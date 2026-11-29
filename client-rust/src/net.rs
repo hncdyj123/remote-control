@@ -86,6 +86,7 @@ impl SharedAppState {
     pub fn request_repaint(&self) {
         if let Some(ctx) = &self.repaint_ctx {
             ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of("rc_incoming_floating_bar"));
         }
     }
 }
@@ -567,6 +568,9 @@ async fn run_engine_loop(
                                 });
                                 let _ = ih.stop_tx.send(true);
                             }
+                            let mut st = shared.lock().unwrap();
+                            st.incoming = None;
+                            st.request_repaint();
                         }
                     }
                 }
@@ -849,6 +853,9 @@ async fn run_engine_loop(
                                 if let Some(ih) = incoming_handle.take() {
                                     let _ = ih.stop_tx.send(true);
                                 }
+                                let mut st = shared.lock().unwrap();
+                                st.incoming = None;
+                                st.request_repaint();
                             }
                         }
                         SignalMessage::Error { message } => {
@@ -1719,6 +1726,7 @@ fn spawn_controlled_session(
                 rotated = true;
             }
             st.incoming = None;
+            st.request_repaint();
             rotated
         };
 

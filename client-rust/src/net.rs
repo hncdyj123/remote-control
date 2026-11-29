@@ -1,0 +1,2138 @@
+use chrono::Local;
+use egui::ColorImage;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::{mpsc, watch};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::config::{AppConfig, ControlRecord, ImageQualityPreset, StorageManager};
+use crate::crypto::{build_auth_proof, verify_incoming_auth, KeyExchangePair, SessionCipher};
+use crate::desktop_win::{
+    apply_key_action, apply_pointer_button, apply_pointer_move, apply_pointer_wheel,
+    apply_text_input, now_ms, poll_local_user_activity, screen_dimensions, trigger_ctrl_alt_del,
+    CapturedFrame, FrameCapturePipeline,
+};
+use crate::protocol::{
+    session_tag_u32, PeerMessage, RelayHandshakePacket, SignalMessage, UdpProbePacket,
+    MAX_RELAY_FRAME_LEN, MAX_SIGNAL_FRAME_LEN, UDP_CHUNK_PAYLOAD_MAX, UDP_MAGIC,
+    UDP_PKT_DATA_CHUNK, UDP_PKT_PUNCH_PING, UDP_PKT_PUNCH_PONG,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkMode {
+    Negotiating,
+    P2pDirect(String),
+    TcpRelay,
+}
+
+impl LinkMode {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Negotiating => "打洞协商中...".to_string(),
+            Self::P2pDirect(_) => "P2P 直连".to_string(),
+            Self::TcpRelay => "中继转发".to_string(),
+        }
+    }
+}
+
+pub struct ViewerSessionView {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub link_mode: LinkMode,
+    pub rtt_ms: u64,
+    pub fps: u32,
+    pub remote_width: u32,
+    pub remote_height: u32,
+    pub peer_local_owner_busy: bool,
+    pub latest_frame: Option<(u32, ColorImage)>,
+    pub status_text: String,
+}
+
+pub struct IncomingSessionView {
+    pub controller_name: String,
+    pub auth_type_label: String,
+    pub link_mode: LinkMode,
+    pub local_owner_yielding: bool,
+    pub started_at_instant: Instant,
+}
+
+pub struct SharedAppState {
+    pub config: AppConfig,
+    pub history: Vec<ControlRecord>,
+    pub signal_connected: bool,
+    pub server_impl: String,
+    pub public_tcp_addr: String,
+    pub public_udp_addr: String,
+    pub local_udp_port: u16,
+    pub online_peers: HashMap<String, String>,
+    pub toast_message: Option<(String, Instant)>,
+    pub connecting_hint: Option<String>,
+    pub viewer: Option<ViewerSessionView>,
+    pub incoming: Option<IncomingSessionView>,
+    pub repaint_ctx: Option<egui::Context>,
+}
+
+impl SharedAppState {
+    pub fn push_toast(&mut self, msg: impl Into<String>) {
+        self.toast_message = Some((msg.into(), Instant::now()));
+        self.request_repaint();
+    }
+
+    pub fn request_repaint(&self) {
+        if let Some(ctx) = &self.repaint_ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum UiCommand {
+    ReconnectSignal,
+    RefreshOnlinePeers,
+    StartRemoteControl {
+        target_id: String,
+        raw_code: String,
+    },
+    SendViewerMsg(PeerMessage),
+    DisconnectViewer,
+    DisconnectIncoming,
+}
+
+pub fn spawn_network_engine(
+    shared: Arc<Mutex<SharedAppState>>,
+    storage: Arc<StorageManager>,
+) -> mpsc::UnboundedSender<UiCommand> {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("Failed to create Tokio runtime");
+        rt.block_on(run_engine_loop(shared, storage, cmd_rx));
+    });
+    cmd_tx
+}
+
+fn discover_local_candidates(udp_v4_port: u16, udp_v6_port: Option<u16>) -> Vec<String> {
+    let mut out = Vec::new();
+    // Prioritize global unicast IPv6 (direct P2P without NAT traversal when both peers have IPv6)
+    if let Some(v6_port) = udp_v6_port {
+        if let Ok(sock6) = StdUdpSocket::bind("[::]:0") {
+            let _ = sock6
+                .connect("[2400:3200::1]:53")
+                .or_else(|_| sock6.connect("[2001:4860:4860::8888]:80"));
+            if let Ok(local) = sock6.local_addr() {
+                if let IpAddr::V6(ip) = local.ip() {
+                    let seg0 = ip.segments()[0];
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    if !ip.is_loopback() && !ip.is_unspecified() && !is_link_local && !is_ula {
+                        out.push(format!("[{ip}]:{v6_port}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.connect("8.8.8.8:80");
+        if let Ok(local) = sock.local_addr() {
+            if let IpAddr::V4(ip) = local.ip() {
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    out.push(format!("{ip}:{udp_v4_port}"));
+                }
+            }
+        }
+    }
+    out.push(format!("127.0.0.1:{udp_v4_port}"));
+    out
+}
+
+async fn write_len_json<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
+    writer: &mut W,
+    val: &T,
+) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(val)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    writer.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+async fn read_len_json<R: AsyncReadExt + Unpin, T: serde::de::DeserializeOwned>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid frame length",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    serde_json::from_slice(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+async fn write_raw_frame<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    writer.write_all(&(data.len() as u32).to_be_bytes()).await?;
+    writer.write_all(data).await?;
+    writer.flush().await
+}
+
+async fn read_raw_frame<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid relay frame length",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+struct PendingControllerHandshake {
+    session_id: String,
+    target_id: String,
+    raw_code: String,
+    kx: KeyExchangePair,
+    force_relay: bool,
+}
+
+struct PendingControlledHandshake {
+    session_id: String,
+    from_id: String,
+    from_name: String,
+    auth_type_code: &'static str,
+    cipher: Arc<SessionCipher>,
+}
+
+struct ActiveSessionHandle {
+    session_id: String,
+    stop_tx: watch::Sender<bool>,
+    switch_relay_tx: mpsc::UnboundedSender<()>,
+    outbound_tx: mpsc::UnboundedSender<PeerMessage>,
+}
+
+/// Shared UDP multiplexer (IPv4 + optional IPv6) so NAT probe AND P2P hole-punching
+/// reuse the exact same local UDP ports!
+struct UdpMultiplexer {
+    sock: Arc<UdpSocket>,
+    local_port: u16,
+    sock_v6: Option<Arc<UdpSocket>>,
+    local_port_v6: Option<u16>,
+    routes: Arc<tokio::sync::RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+}
+
+impl UdpMultiplexer {
+    async fn bind_new(shared: Arc<Mutex<SharedAppState>>) -> std::io::Result<Self> {
+        let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let local_port = sock.local_addr()?.port();
+        let (sock_v6, local_port_v6) = match UdpSocket::bind("[::]:0").await {
+            Ok(s6) => {
+                let p6 = s6.local_addr().ok().map(|a| a.port());
+                (Some(Arc::new(s6)), p6)
+            }
+            Err(_) => (None, None),
+        };
+        {
+            let mut st = shared.lock().unwrap();
+            st.local_udp_port = local_port;
+        }
+        let routes: Arc<
+            tokio::sync::RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>,
+        > = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+
+        let recv_sock = sock.clone();
+        let recv_routes = routes.clone();
+        let recv_shared = shared.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, src)) = recv_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let pkt = &buf[..n];
+                if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                    let tag = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                    if let Some(tx) = recv_routes.read().await.get(&tag) {
+                        let _ = tx.send((src, pkt.to_vec()));
+                    }
+                } else if let Ok(UdpProbePacket::ProbeAck {
+                    public_udp_addr, ..
+                }) = serde_json::from_slice::<UdpProbePacket>(pkt)
+                {
+                    let mut st = recv_shared.lock().unwrap();
+                    st.public_udp_addr = public_udp_addr;
+                    st.request_repaint();
+                }
+            }
+        });
+
+        if let Some(s6) = sock_v6.clone() {
+            let recv_routes6 = routes.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    let Ok((n, src)) = s6.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let pkt = &buf[..n];
+                    if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                        let tag = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+                        if let Some(tx) = recv_routes6.read().await.get(&tag) {
+                            let _ = tx.send((src, pkt.to_vec()));
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            sock,
+            local_port,
+            sock_v6,
+            local_port_v6,
+            routes,
+        })
+    }
+
+    async fn send_to_addr(&self, buf: &[u8], addr: SocketAddr) {
+        if addr.is_ipv6() {
+            if let Some(s6) = &self.sock_v6 {
+                let _ = s6.send_to(buf, addr).await;
+            }
+        } else {
+            let _ = self.sock.send_to(buf, addr).await;
+        }
+    }
+
+    fn socket_for(&self, addr: SocketAddr) -> Arc<UdpSocket> {
+        if addr.is_ipv6() {
+            if let Some(s6) = &self.sock_v6 {
+                return s6.clone();
+            }
+        }
+        self.sock.clone()
+    }
+
+    fn local_candidates(&self) -> Vec<String> {
+        discover_local_candidates(self.local_port, self.local_port_v6)
+    }
+
+    async fn send_probe(&self, server_host: &str, probe_port: u16, device_id: &str) {
+        let probe = UdpProbePacket::Probe {
+            device_id: device_id.to_string(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&probe) {
+            let target = format!("{server_host}:{probe_port}");
+            let _ = self.sock.send_to(&bytes, &target).await;
+        }
+    }
+}
+
+async fn run_engine_loop(
+    shared: Arc<Mutex<SharedAppState>>,
+    storage: Arc<StorageManager>,
+    mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
+) {
+    let udp_mux = match UdpMultiplexer::bind_new(shared.clone()).await {
+        Ok(m) => Arc::new(m),
+        Err(e) => {
+            warn!("Failed to bind UDP multiplexer: {e}");
+            return;
+        }
+    };
+
+    let mut pending_ctrl: Option<PendingControllerHandshake> = None;
+    let mut pending_controlled: Option<PendingControlledHandshake> = None;
+    let mut viewer_handle: Option<ActiveSessionHandle> = None;
+    let mut incoming_handle: Option<ActiveSessionHandle> = None;
+
+    loop {
+        let (server_host, signal_port, device_id, device_name) = {
+            let st = shared.lock().unwrap();
+            (
+                st.config.server_host.trim().to_string(),
+                st.config.signal_port,
+                st.config.device_id.clone(),
+                st.config.device_name.clone(),
+            )
+        };
+        let signal_target = format!("{server_host}:{signal_port}");
+
+        let connect_res =
+            tokio::time::timeout(Duration::from_secs(4), TcpStream::connect(&signal_target)).await;
+        let stream = match connect_res {
+            Ok(Ok(s)) => s,
+            _ => {
+                {
+                    let mut st = shared.lock().unwrap();
+                    st.signal_connected = false;
+                    st.request_repaint();
+                }
+                // Still drain commands while offline so UI remains responsive
+                let wait_until = tokio::time::Instant::now() + Duration::from_secs(3);
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(wait_until) => break,
+                        Some(cmd) = cmd_rx.recv() => {
+                            if matches!(cmd, UiCommand::ReconnectSignal) {
+                                break;
+                            }
+                            if matches!(cmd, UiCommand::StartRemoteControl { .. }) {
+                                let mut st = shared.lock().unwrap();
+                                st.connecting_hint = None;
+                                st.push_toast("未连接到信令服务器，请检查「服务与网络」配置");
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        let _ = stream.set_nodelay(true);
+        let (mut sig_reader, mut sig_writer) = stream.into_split();
+        let (sig_out_tx, mut sig_out_rx) = mpsc::unbounded_channel::<SignalMessage>();
+        let (sig_in_tx, mut sig_in_rx) = mpsc::unbounded_channel::<SignalMessage>();
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = sig_out_rx.recv().await {
+                if write_len_json(&mut sig_writer, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let reader_task = tokio::spawn(async move {
+            while let Ok(msg) =
+                read_len_json::<_, SignalMessage>(&mut sig_reader, MAX_SIGNAL_FRAME_LEN).await
+            {
+                if sig_in_tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let lan_addrs = udp_mux.local_candidates();
+        let _ = sig_out_tx.send(SignalMessage::Register {
+            device_id: device_id.clone(),
+            device_name,
+            os_name: "Windows 10+".to_string(),
+            local_addrs: lan_addrs,
+            version: "1.0.0".to_string(),
+        });
+
+        udp_mux
+            .send_probe(&server_host, signal_port, &device_id)
+            .await;
+
+        let mut hb_interval = tokio::time::interval(Duration::from_secs(15));
+        hb_interval.tick().await;
+
+        let mut reconnect_requested = false;
+
+        loop {
+            tokio::select! {
+                _ = hb_interval.tick() => {
+                    let (dev_id, saved_ids) = {
+                        let st = shared.lock().unwrap();
+                        let ids: Vec<String> = st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect();
+                        (st.config.device_id.clone(), ids)
+                    };
+                    let addrs = udp_mux.local_candidates();
+                    let _ = sig_out_tx.send(SignalMessage::Heartbeat {
+                        device_id: dev_id.clone(),
+                        local_addrs: addrs,
+                    });
+                    udp_mux.send_probe(&server_host, signal_port, &dev_id).await;
+                    if !saved_ids.is_empty() {
+                        let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
+                    }
+                }
+
+                Some(cmd) = cmd_rx.recv() => {
+                    match cmd {
+                        UiCommand::ReconnectSignal => {
+                            reconnect_requested = true;
+                            break;
+                        }
+                        UiCommand::RefreshOnlinePeers => {
+                            let ids: Vec<String> = {
+                                let st = shared.lock().unwrap();
+                                st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect()
+                            };
+                            if !ids.is_empty() {
+                                let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: ids });
+                            }
+                        }
+                        UiCommand::StartRemoteControl { target_id, raw_code } => {
+                            let norm_target = AppConfig::normalize_device_id(&target_id);
+                            let (my_id, my_name, force_relay) = {
+                                let mut st = shared.lock().unwrap();
+                                if norm_target.len() != 9 {
+                                    st.push_toast("请输入 9 位伙伴识别码");
+                                    continue;
+                                }
+                                if norm_target == st.config.device_id {
+                                    st.push_toast("不能在同一实例内远控本机自身识别码（可指定 --data-dir 启动第二实例测试）");
+                                    continue;
+                                }
+                                if raw_code.trim().is_empty() {
+                                    st.push_toast("请输入伙伴验证码");
+                                    continue;
+                                }
+                                st.connecting_hint = Some(format!("正在向 {} 发起安全鉴权...", AppConfig::format_device_id(&norm_target)));
+                                st.request_repaint();
+                                (st.config.device_id.clone(), st.config.device_name.clone(), st.config.force_relay)
+                            };
+
+                            if let Some(old) = viewer_handle.take() {
+                                let _ = old.stop_tx.send(true);
+                            }
+
+                            let session_id = Uuid::new_v4().to_string();
+                            let kx = KeyExchangePair::generate();
+                            let auth_proof = build_auth_proof(&session_id, &norm_target, raw_code.trim());
+                            let cands = udp_mux.local_candidates();
+
+                            let _ = sig_out_tx.send(SignalMessage::ConnectReq {
+                                session_id: session_id.clone(),
+                                from_device_id: my_id,
+                                from_device_name: my_name,
+                                target_device_id: norm_target.clone(),
+                                auth_proof,
+                                controller_public_key: kx.public_hex.clone(),
+                                controller_candidates: cands,
+                                force_relay,
+                            });
+
+                            pending_ctrl = Some(PendingControllerHandshake {
+                                session_id,
+                                target_id: norm_target,
+                                raw_code: raw_code.trim().to_string(),
+                                kx,
+                                force_relay,
+                            });
+                        }
+                        UiCommand::SendViewerMsg(pmsg) => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh.outbound_tx.send(pmsg);
+                            }
+                        }
+                        UiCommand::DisconnectViewer => {
+                            if let Some(vh) = viewer_handle.take() {
+                                let _ = vh.outbound_tx.send(PeerMessage::CloseSession {
+                                    reason: "主控端主动结束会话".to_string(),
+                                });
+                                let _ = sig_out_tx.send(SignalMessage::SessionEnd {
+                                    session_id: vh.session_id,
+                                    reason: "USER_DISCONNECT".to_string(),
+                                });
+                                let _ = vh.stop_tx.send(true);
+                            }
+                            let mut st = shared.lock().unwrap();
+                            st.viewer = None;
+                            st.connecting_hint = None;
+                            st.request_repaint();
+                        }
+                        UiCommand::DisconnectIncoming => {
+                            if let Some(ih) = incoming_handle.take() {
+                                let _ = ih.outbound_tx.send(PeerMessage::CloseSession {
+                                    reason: "被控端主动断开远控".to_string(),
+                                });
+                                let _ = sig_out_tx.send(SignalMessage::SessionEnd {
+                                    session_id: ih.session_id,
+                                    reason: "HOST_DISCONNECT".to_string(),
+                                });
+                                let _ = ih.stop_tx.send(true);
+                            }
+                        }
+                    }
+                }
+
+                frame_res = sig_in_rx.recv() => {
+                    let Some(msg) = frame_res else {
+                        break;
+                    };
+                    match msg {
+                        SignalMessage::RegisterAck {
+                            public_tcp_addr,
+                            public_udp_addr,
+                            udp_probe_port,
+                            relay_port,
+                            server_impl,
+                            ..
+                        } => {
+                            let saved_ids: Vec<String> = {
+                                let mut st = shared.lock().unwrap();
+                                st.signal_connected = true;
+                                st.server_impl = server_impl;
+                                st.public_tcp_addr = public_tcp_addr;
+                                if let Some(u) = public_udp_addr {
+                                    st.public_udp_addr = u;
+                                }
+                                if relay_port > 0 {
+                                    st.config.relay_port = relay_port;
+                                }
+                                st.request_repaint();
+                                st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect()
+                            };
+                            let probe_p = if udp_probe_port > 0 { udp_probe_port } else { signal_port };
+                            udp_mux.send_probe(&server_host, probe_p, &device_id).await;
+                            if !saved_ids.is_empty() {
+                                let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
+                            }
+                        }
+                        SignalMessage::HeartbeatAck { public_udp_addr, .. } => {
+                            if let Some(u) = public_udp_addr {
+                                let mut st = shared.lock().unwrap();
+                                st.public_udp_addr = u;
+                            }
+                        }
+                        SignalMessage::QueryOnlineAck { online_devices } => {
+                            let mut st = shared.lock().unwrap();
+                            st.online_peers = online_devices;
+                            st.request_repaint();
+                        }
+                        SignalMessage::ConnectReq {
+                            session_id,
+                            from_device_id,
+                            from_device_name,
+                            auth_proof,
+                            controller_public_key,
+                            ..
+                        } => {
+                            let (cfg_snapshot, already_busy) = {
+                                let st = shared.lock().unwrap();
+                                (st.config.clone(), st.incoming.is_some())
+                            };
+
+                            if already_busy {
+                                let _ = sig_out_tx.send(SignalMessage::ConnectResp {
+                                    session_id,
+                                    accepted: false,
+                                    reason: "被控端当前正处于另一远控会话中".to_string(),
+                                    auth_type: String::new(),
+                                    controlled_device_id: cfg_snapshot.device_id,
+                                    controlled_device_name: cfg_snapshot.device_name,
+                                    controlled_public_key: String::new(),
+                                    controlled_candidates: Vec::new(),
+                                    screen_width: 0,
+                                    screen_height: 0,
+                                    relay_port: None,
+                                    relay_token: None,
+                                });
+                                continue;
+                            }
+
+                            let Some(matched_auth) = verify_incoming_auth(&cfg_snapshot, &session_id, &auth_proof) else {
+                                let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                let rec = ControlRecord {
+                                    id: Uuid::new_v4().to_string(),
+                                    direction: "INCOMING".to_string(),
+                                    peer_device_id: from_device_id.clone(),
+                                    peer_device_name: from_device_name.clone(),
+                                    transport_mode: "未建连".to_string(),
+                                    auth_type: "验证码错误".to_string(),
+                                    started_at: now_str.clone(),
+                                    ended_at: now_str,
+                                    duration_sec: 0,
+                                    result_note: "对方输入的验证码不匹配，已拦截".to_string(),
+                                };
+                                let updated = storage.append_history(rec);
+                                {
+                                    let mut st = shared.lock().unwrap();
+                                    st.history = updated;
+                                    st.push_toast(format!("已拦截来自 {} 的错误验证码连接请求", AppConfig::format_device_id(&from_device_id)));
+                                }
+                                let _ = sig_out_tx.send(SignalMessage::ConnectResp {
+                                    session_id,
+                                    accepted: false,
+                                    reason: "验证码不正确或已失效".to_string(),
+                                    auth_type: String::new(),
+                                    controlled_device_id: cfg_snapshot.device_id,
+                                    controlled_device_name: cfg_snapshot.device_name,
+                                    controlled_public_key: String::new(),
+                                    controlled_candidates: Vec::new(),
+                                    screen_width: 0,
+                                    screen_height: 0,
+                                    relay_port: None,
+                                    relay_token: None,
+                                });
+                                continue;
+                            };
+
+                            let kx = KeyExchangePair::generate();
+                            let my_pub = kx.public_hex.clone();
+                            let Ok(cipher) = kx.derive_cipher(&controller_public_key, &session_id) else {
+                                continue;
+                            };
+                            let (sw, sh) = screen_dimensions();
+                            let local_cands = udp_mux.local_candidates();
+
+                            pending_controlled = Some(PendingControlledHandshake {
+                                session_id: session_id.clone(),
+                                from_id: from_device_id,
+                                from_name: from_device_name,
+                                auth_type_code: matched_auth,
+                                cipher: Arc::new(cipher),
+                            });
+
+                            let _ = sig_out_tx.send(SignalMessage::ConnectResp {
+                                session_id,
+                                accepted: true,
+                                reason: "OK".to_string(),
+                                auth_type: matched_auth.to_string(),
+                                controlled_device_id: cfg_snapshot.device_id,
+                                controlled_device_name: cfg_snapshot.device_name,
+                                controlled_public_key: my_pub,
+                                controlled_candidates: local_cands,
+                                screen_width: sw,
+                                screen_height: sh,
+                                relay_port: None,
+                                relay_token: None,
+                            });
+                        }
+                        SignalMessage::RelayInfo {
+                            session_id,
+                            relay_port,
+                            relay_token,
+                            controller_candidates,
+                            force_relay,
+                        } => {
+                            let Some(pc) = pending_controlled.take() else {
+                                continue;
+                            };
+                            if pc.session_id != session_id {
+                                continue;
+                            }
+                            if let Some(old) = incoming_handle.take() {
+                                let _ = old.stop_tx.send(true);
+                            }
+                            let handle = spawn_controlled_session(
+                                pc,
+                                server_host.clone(),
+                                relay_port,
+                                relay_token,
+                                controller_candidates,
+                                force_relay,
+                                udp_mux.clone(),
+                                shared.clone(),
+                                storage.clone(),
+                            );
+                            incoming_handle = Some(handle);
+                        }
+                        SignalMessage::ConnectResp {
+                            session_id,
+                            accepted,
+                            reason,
+                            auth_type,
+                            controlled_device_id,
+                            controlled_device_name,
+                            controlled_public_key,
+                            controlled_candidates,
+                            screen_width,
+                            screen_height,
+                            relay_port,
+                            relay_token,
+                        } => {
+                            let Some(pctrl) = pending_ctrl.take() else {
+                                continue;
+                            };
+                            if pctrl.session_id != session_id {
+                                continue;
+                            }
+                            if !accepted {
+                                let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                let rec = ControlRecord {
+                                    id: Uuid::new_v4().to_string(),
+                                    direction: "OUTGOING".to_string(),
+                                    peer_device_id: pctrl.target_id.clone(),
+                                    peer_device_name: controlled_device_name,
+                                    transport_mode: "未建连".to_string(),
+                                    auth_type: "鉴权失败".to_string(),
+                                    started_at: now_str.clone(),
+                                    ended_at: now_str,
+                                    duration_sec: 0,
+                                    result_note: reason.clone(),
+                                };
+                                let updated = storage.append_history(rec);
+                                let mut st = shared.lock().unwrap();
+                                st.history = updated;
+                                st.connecting_hint = None;
+                                st.push_toast(format!("连接失败: {reason}"));
+                                continue;
+                            }
+
+                            let Ok(cipher) = pctrl.kx.derive_cipher(&controlled_public_key, &session_id) else {
+                                let mut st = shared.lock().unwrap();
+                                st.connecting_hint = None;
+                                st.push_toast("端到端密钥协商失败");
+                                continue;
+                            };
+
+                            // Save partner device automatically into device book
+                            {
+                                let mut st = shared.lock().unwrap();
+                                let save_perm = if auth_type == "PERMANENT" {
+                                    Some(pctrl.raw_code.as_str())
+                                } else {
+                                    None
+                                };
+                                st.config.upsert_saved_device(
+                                    &controlled_device_id,
+                                    &controlled_device_name,
+                                    "",
+                                    save_perm,
+                                );
+                                let _ = storage.save_config(&st.config);
+                            }
+
+                            let r_port = relay_port.unwrap_or_else(|| shared.lock().unwrap().config.relay_port);
+                            let r_tok = relay_token.unwrap_or_default();
+
+                            let handle = spawn_controller_session(
+                                session_id,
+                                controlled_device_id,
+                                controlled_device_name,
+                                auth_type,
+                                screen_width,
+                                screen_height,
+                                Arc::new(cipher),
+                                controlled_candidates,
+                                pctrl.force_relay,
+                                server_host.clone(),
+                                r_port,
+                                r_tok,
+                                sig_out_tx.clone(),
+                                udp_mux.clone(),
+                                shared.clone(),
+                                storage.clone(),
+                            );
+                            viewer_handle = Some(handle);
+                        }
+                        SignalMessage::SwitchRelay { session_id, .. } => {
+                            if let Some(ih) = &incoming_handle {
+                                if ih.session_id == session_id {
+                                    let _ = ih.switch_relay_tx.send(());
+                                }
+                            }
+                        }
+                        SignalMessage::SessionEnd { session_id, .. } => {
+                            if viewer_handle.as_ref().map(|h| h.session_id.as_str()) == Some(session_id.as_str()) {
+                                if let Some(vh) = viewer_handle.take() {
+                                    let _ = vh.stop_tx.send(true);
+                                }
+                            }
+                            if incoming_handle.as_ref().map(|h| h.session_id.as_str()) == Some(session_id.as_str()) {
+                                if let Some(ih) = incoming_handle.take() {
+                                    let _ = ih.stop_tx.send(true);
+                                }
+                            }
+                        }
+                        SignalMessage::Error { message } => {
+                            let mut st = shared.lock().unwrap();
+                            st.connecting_hint = None;
+                            st.push_toast(format!("服务端提示: {message}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        writer_task.abort();
+        reader_task.abort();
+        {
+            let mut st = shared.lock().unwrap();
+            st.signal_connected = false;
+            st.request_repaint();
+        }
+        if !reconnect_requested {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+enum EstablishedTransport {
+    P2p {
+        peer_addr: SocketAddr,
+        udp_sock: Arc<UdpSocket>,
+        udp_rx: mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>,
+    },
+    Relay {
+        stream: TcpStream,
+    },
+}
+
+fn build_punch_packet(pkt_type: u8, session_tag: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    out.extend_from_slice(&UDP_MAGIC);
+    out.push(pkt_type);
+    out.push(0);
+    out.extend_from_slice(&session_tag.to_be_bytes());
+    out
+}
+
+fn fragment_udp_payload(session_tag: u32, frame_seq: u32, encrypted: &[u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = encrypted.chunks(UDP_CHUNK_PAYLOAD_MAX).collect();
+    let total = chunks.len().max(1) as u16;
+    let mut packets = Vec::with_capacity(chunks.len());
+    for (idx, part) in chunks.into_iter().enumerate() {
+        let mut pkt = Vec::with_capacity(16 + part.len());
+        pkt.extend_from_slice(&UDP_MAGIC);
+        pkt.push(UDP_PKT_DATA_CHUNK);
+        pkt.push(0);
+        pkt.extend_from_slice(&session_tag.to_be_bytes());
+        pkt.extend_from_slice(&frame_seq.to_be_bytes());
+        pkt.extend_from_slice(&(idx as u16).to_be_bytes());
+        pkt.extend_from_slice(&total.to_be_bytes());
+        pkt.extend_from_slice(part);
+        packets.push(pkt);
+    }
+    packets
+}
+
+struct UdpChunkAssembler {
+    buckets: HashMap<u32, (Instant, u16, HashMap<u16, Vec<u8>>)>,
+}
+
+impl UdpChunkAssembler {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn feed(&mut self, pkt: &[u8]) -> Option<Vec<u8>> {
+        if pkt.len() < 16 || pkt[0..2] != UDP_MAGIC || pkt[2] != UDP_PKT_DATA_CHUNK {
+            return None;
+        }
+        let seq = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+        let idx = u16::from_be_bytes([pkt[12], pkt[13]]);
+        let total = u16::from_be_bytes([pkt[14], pkt[15]]);
+        if total == 0 || idx >= total || total > 8192 {
+            return None;
+        }
+
+        let now = Instant::now();
+        if self.buckets.len() > 24 {
+            self.buckets
+                .retain(|_, (ts, _, _)| now.duration_since(*ts) < Duration::from_secs(2));
+        }
+
+        let entry = self
+            .buckets
+            .entry(seq)
+            .or_insert_with(|| (now, total, HashMap::with_capacity(total as usize)));
+        entry.2.insert(idx, pkt[16..].to_vec());
+
+        if entry.2.len() == total as usize {
+            let (_, tot, mut parts) = self.buckets.remove(&seq)?;
+            let mut full = Vec::new();
+            for i in 0..tot {
+                full.extend_from_slice(&parts.remove(&i)?);
+            }
+            return Some(full);
+        }
+        None
+    }
+}
+
+async fn connect_tcp_relay(
+    server_host: &str,
+    relay_port: u16,
+    session_id: &str,
+    device_id: &str,
+    role: &str,
+    relay_token: &str,
+) -> Result<TcpStream, String> {
+    let addr = format!("{server_host}:{relay_port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| "连接中继服务器超时".to_string())?
+        .map_err(|e| format!("连接中继服务器失败: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let bind_pkt = RelayHandshakePacket {
+        msg_type: "RELAY_BIND".to_string(),
+        session_id: session_id.to_string(),
+        device_id: Some(device_id.to_string()),
+        role: Some(role.to_string()),
+        relay_token: Some(relay_token.to_string()),
+    };
+    write_len_json(&mut stream, &bind_pkt)
+        .await
+        .map_err(|e| format!("发送中继绑定请求失败: {e}"))?;
+
+    let ready: RelayHandshakePacket = tokio::time::timeout(
+        Duration::from_secs(12),
+        read_len_json(&mut stream, 64 * 1024),
+    )
+    .await
+    .map_err(|_| "等待中继通道对端就绪超时".to_string())?
+    .map_err(|e| format!("中继握手失败: {e}"))?;
+
+    if ready.msg_type != "RELAY_READY" {
+        return Err("中继服务器拒绝配对".to_string());
+    }
+    Ok(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_controller_session(
+    session_id: String,
+    peer_id: String,
+    peer_name: String,
+    auth_type: String,
+    init_w: u32,
+    init_h: u32,
+    cipher: Arc<SessionCipher>,
+    peer_candidates: Vec<String>,
+    force_relay: bool,
+    server_host: String,
+    relay_port: u16,
+    relay_token: String,
+    sig_out_tx: mpsc::UnboundedSender<SignalMessage>,
+    udp_mux: Arc<UdpMultiplexer>,
+    shared: Arc<Mutex<SharedAppState>>,
+    storage: Arc<StorageManager>,
+) -> ActiveSessionHandle {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (switch_relay_tx, _switch_relay_rx) = mpsc::unbounded_channel();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<PeerMessage>();
+    let sess_clone = session_id.clone();
+
+    tokio::spawn(async move {
+        let started_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let started_inst = Instant::now();
+        let (my_device_id, p2p_timeout_ms, init_preset) = {
+            let mut st = shared.lock().unwrap();
+            st.connecting_hint = None;
+            st.viewer = Some(ViewerSessionView {
+                peer_id: peer_id.clone(),
+                peer_name: if peer_name.is_empty() {
+                    AppConfig::format_device_id(&peer_id)
+                } else {
+                    peer_name.clone()
+                },
+                link_mode: LinkMode::Negotiating,
+                rtt_ms: 0,
+                fps: 0,
+                remote_width: init_w.max(1280),
+                remote_height: init_h.max(720),
+                peer_local_owner_busy: false,
+                latest_frame: None,
+                status_text: if force_relay {
+                    "已启用强制中继，正在建立加密中继通道...".to_string()
+                } else {
+                    "正在并发执行 UDP P2P 打洞...".to_string()
+                },
+            });
+            st.request_repaint();
+            (
+                st.config.device_id.clone(),
+                st.config.p2p_timeout_ms.max(800),
+                st.config.quality_preset,
+            )
+        };
+
+        let tag = session_tag_u32(&session_id);
+        let (udp_tx, mut udp_rx) = mpsc::unbounded_channel();
+        udp_mux.routes.write().await.insert(tag, udp_tx);
+
+        // Step 1: Attempt UDP P2P Hole Punching unless force_relay
+        let mut established: Option<EstablishedTransport> = None;
+        if !force_relay {
+            let parsed_cands: Vec<SocketAddr> = peer_candidates
+                .iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                .collect();
+
+            if !parsed_cands.is_empty() {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(p2p_timeout_ms);
+                let mut punch_tick = tokio::time::interval(Duration::from_millis(140));
+                let ping_pkt = build_punch_packet(UDP_PKT_PUNCH_PING, tag);
+                let pong_pkt = build_punch_packet(UDP_PKT_PUNCH_PONG, tag);
+
+                while tokio::time::Instant::now() < deadline {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        _ = punch_tick.tick() => {
+                            for cand in &parsed_cands {
+                                udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                            }
+                        }
+                        Some((src, pkt)) = udp_rx.recv() => {
+                            if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                                if pkt[2] == UDP_PKT_PUNCH_PING {
+                                    udp_mux.send_to_addr(&pong_pkt, src).await;
+                                    udp_mux.send_to_addr(&ping_pkt, src).await;
+                                } else if pkt[2] == UDP_PKT_PUNCH_PONG {
+                                    udp_mux.send_to_addr(&pong_pkt, src).await;
+                                    info!("Controller P2P hole punch succeeded -> {}", src);
+                                    established = Some(EstablishedTransport::P2p {
+                                        peer_addr: src,
+                                        udp_sock: udp_mux.socket_for(src),
+                                        udp_rx,
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 2: Fallback to TCP Relay if P2P did not succeed
+        if established.is_none() && !*stop_rx.borrow() {
+            info!("Controller falling back to TCP Relay for session {}", session_id);
+            {
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.status_text = "P2P 直连不可达，正在自动回退至中继服务器...".to_string();
+                }
+                st.request_repaint();
+            }
+            let _ = sig_out_tx.send(SignalMessage::SwitchRelay {
+                session_id: session_id.clone(),
+                reason: "P2P_FALLBACK".to_string(),
+            });
+            match connect_tcp_relay(
+                &server_host,
+                relay_port,
+                &session_id,
+                &my_device_id,
+                "CONTROLLER",
+                &relay_token,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    established = Some(EstablishedTransport::Relay { stream });
+                }
+                Err(err) => {
+                    let mut st = shared.lock().unwrap();
+                    st.viewer = None;
+                    st.push_toast(format!("P2P 及中继回退均失败: {err}"));
+                }
+            }
+        }
+
+        let mut transport_label = "未建连".to_string();
+        let mut end_note = "连接已断开".to_string();
+
+        if let Some(transport) = established {
+            let link_mode = match &transport {
+                EstablishedTransport::P2p { peer_addr, .. } => {
+                    transport_label = "P2P 直连".to_string();
+                    LinkMode::P2pDirect(peer_addr.to_string())
+                }
+                EstablishedTransport::Relay { .. } => {
+                    transport_label = "中继转发".to_string();
+                    LinkMode::TcpRelay
+                }
+            };
+            {
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.link_mode = link_mode;
+                    v.status_text = "安全加密传输中".to_string();
+                }
+                st.request_repaint();
+            }
+
+            // Send initial quality preference
+            let _ = outbound_rx; // keep ownership clean below
+            end_note = run_controller_media_loop(
+                tag,
+                init_preset,
+                transport,
+                cipher,
+                &mut outbound_rx,
+                &mut stop_rx,
+                &shared,
+            )
+            .await;
+        }
+
+        udp_mux.routes.write().await.remove(&tag);
+
+        let ended_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let auth_label = if auth_type == "PERMANENT" {
+            "长期验证码"
+        } else {
+            "单次验证码"
+        };
+        let end_note_toast = if end_note != "正常结束远控" && end_note != "主控端主动断开" {
+            Some(format!("远控会话已断开: {end_note}"))
+        } else {
+            None
+        };
+        let rec = ControlRecord {
+            id: Uuid::new_v4().to_string(),
+            direction: "OUTGOING".to_string(),
+            peer_device_id: peer_id,
+            peer_device_name: peer_name,
+            transport_mode: transport_label,
+            auth_type: auth_label.to_string(),
+            started_at: started_wall,
+            ended_at: ended_wall,
+            duration_sec: started_inst.elapsed().as_secs(),
+            result_note: end_note,
+        };
+        let updated = storage.append_history(rec);
+        {
+            let mut st = shared.lock().unwrap();
+            st.history = updated;
+            st.viewer = None;
+            if let Some(msg) = end_note_toast {
+                st.push_toast(msg);
+            } else {
+                st.request_repaint();
+            }
+        }
+    });
+
+    ActiveSessionHandle {
+        session_id: sess_clone,
+        stop_tx,
+        switch_relay_tx,
+        outbound_tx,
+    }
+}
+
+async fn run_controller_media_loop(
+    session_tag: u32,
+    init_preset: ImageQualityPreset,
+    transport: EstablishedTransport,
+    cipher: Arc<SessionCipher>,
+    outbound_rx: &mut mpsc::UnboundedReceiver<PeerMessage>,
+    stop_rx: &mut watch::Receiver<bool>,
+    shared: &Arc<Mutex<SharedAppState>>,
+) -> String {
+    let mut ping_tick = tokio::time::interval(Duration::from_secs(3));
+    let mut fps_counter: u32 = 0;
+    let mut fps_window = Instant::now();
+    let mut udp_seq: u32 = 1;
+    let mut canvas = ControllerCanvas::default();
+
+    let init_msg = PeerMessage::SetQuality {
+        preset: init_preset,
+    };
+
+    match transport {
+        EstablishedTransport::P2p {
+            peer_addr,
+            udp_sock,
+            mut udp_rx,
+        } => {
+            if let Ok(plain) = serde_json::to_vec(&init_msg) {
+                if let Ok(enc) = cipher.encrypt(1, &plain) {
+                    for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
+                        let _ = udp_sock.send_to(&pkt, peer_addr).await;
+                    }
+                    udp_seq = udp_seq.wrapping_add(1);
+                }
+            }
+            let mut assembler = UdpChunkAssembler::new();
+            let mut last_recv = Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => return "正常结束远控".to_string(),
+                    _ = ping_tick.tick() => {
+                        if last_recv.elapsed() > Duration::from_secs(15) {
+                            return "P2P 连接超时断开".to_string();
+                        }
+                        let ping = PeerMessage::Ping { sent_ms: now_ms() };
+                        if let Ok(plain) = serde_json::to_vec(&ping) {
+                            if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
+                                    let _ = udp_sock.send_to(&pkt, peer_addr).await;
+                                }
+                                udp_seq = udp_seq.wrapping_add(1);
+                            }
+                        }
+                    }
+                    Some(out_msg) = outbound_rx.recv() => {
+                        let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
+                            if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
+                                    let _ = udp_sock.send_to(&pkt, peer_addr).await;
+                                }
+                                udp_seq = udp_seq.wrapping_add(1);
+                            }
+                        }
+                        if is_close {
+                            return "主控端主动断开".to_string();
+                        }
+                    }
+                    Some((_src, pkt)) = udp_rx.recv() => {
+                        last_recv = Instant::now();
+                        if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC && pkt[2] == UDP_PKT_PUNCH_PING {
+                            let pong = build_punch_packet(UDP_PKT_PUNCH_PONG, session_tag);
+                            let _ = udp_sock.send_to(&pong, peer_addr).await;
+                            continue;
+                        }
+                        if let Some(enc_full) = assembler.feed(&pkt) {
+                            match handle_controller_incoming_packet(
+                                &enc_full,
+                                &cipher,
+                                &mut fps_counter,
+                                &mut fps_window,
+                                &mut canvas,
+                                shared,
+                            ) {
+                                ControllerAction::None => {}
+                                ControllerAction::SendAck(seq) => {
+                                    let ack = PeerMessage::FrameAck { seq };
+                                    if let Ok(plain) = ack.encode_wire() {
+                                        if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                            for p in fragment_udp_payload(session_tag, udp_seq, &enc) {
+                                                let _ = udp_sock.send_to(&p, peer_addr).await;
+                                            }
+                                            udp_seq = udp_seq.wrapping_add(1);
+                                        }
+                                    }
+                                }
+                                ControllerAction::Closed(reason) => return reason,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EstablishedTransport::Relay { stream } => {
+            let (mut r_read, mut r_write) = stream.into_split();
+            let (relay_in_tx, mut relay_in_rx) = mpsc::channel::<Vec<u8>>(32);
+            let relay_reader_task = tokio::spawn(async move {
+                while let Ok(frame) = read_raw_frame(&mut r_read, MAX_RELAY_FRAME_LEN).await {
+                    if relay_in_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            if let Ok(plain) = serde_json::to_vec(&init_msg) {
+                if let Ok(enc) = cipher.encrypt(1, &plain) {
+                    let _ = write_raw_frame(&mut r_write, &enc).await;
+                }
+            }
+            let exit_reason = loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break "正常结束远控".to_string(),
+                    _ = ping_tick.tick() => {
+                        let ping = PeerMessage::Ping { sent_ms: now_ms() };
+                        if let Ok(plain) = serde_json::to_vec(&ping) {
+                            if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                if write_raw_frame(&mut r_write, &enc).await.is_err() {
+                                    break "中继连接已关闭".to_string();
+                                }
+                            }
+                        }
+                    }
+                    Some(out_msg) = outbound_rx.recv() => {
+                        let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
+                            if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                let _ = write_raw_frame(&mut r_write, &enc).await;
+                            }
+                        }
+                        if is_close {
+                            break "主控端主动断开".to_string();
+                        }
+                    }
+                    frame_opt = relay_in_rx.recv() => {
+                        let Some(enc_full) = frame_opt else {
+                            break "对端已断开中继会话".to_string();
+                        };
+                        match handle_controller_incoming_packet(
+                            &enc_full,
+                            &cipher,
+                            &mut fps_counter,
+                            &mut fps_window,
+                            &mut canvas,
+                            shared,
+                        ) {
+                            ControllerAction::None => {}
+                            ControllerAction::SendAck(seq) => {
+                                let ack = PeerMessage::FrameAck { seq };
+                                if let Ok(plain) = ack.encode_wire() {
+                                    if let Ok(enc) = cipher.encrypt(1, &plain) {
+                                        if write_raw_frame(&mut r_write, &enc).await.is_err() {
+                                            break "中继连接已关闭".to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            ControllerAction::Closed(reason) => break reason,
+                        }
+                    }
+                }
+            };
+            relay_reader_task.abort();
+            exit_reason
+        }
+    }
+}
+
+#[derive(Default)]
+struct ControllerCanvas {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+enum ControllerAction {
+    None,
+    SendAck(u32),
+    Closed(String),
+}
+
+fn handle_controller_incoming_packet(
+    enc_full: &[u8],
+    cipher: &SessionCipher,
+    fps_counter: &mut u32,
+    fps_window: &mut Instant,
+    canvas: &mut ControllerCanvas,
+    shared: &Arc<Mutex<SharedAppState>>,
+) -> ControllerAction {
+    let Ok(plain) = cipher.decrypt(enc_full) else {
+        return ControllerAction::None;
+    };
+    let Some(msg) = PeerMessage::decode_wire(&plain) else {
+        return ControllerAction::None;
+    };
+    match msg {
+        PeerMessage::Pong { sent_ms } => {
+            let rtt = now_ms().saturating_sub(sent_ms);
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.rtt_ms = rtt;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::VideoFrame {
+            seq,
+            width,
+            height,
+            jpeg_bytes,
+        } => {
+            if let Ok(dyn_img) = image::load_from_memory(&jpeg_bytes) {
+                let rgba = dyn_img.to_rgba8();
+                let w = rgba.width();
+                let h = rgba.height();
+                canvas.width = w;
+                canvas.height = h;
+                canvas.rgba = rgba.into_raw();
+                let color_img =
+                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &canvas.rgba);
+                *fps_counter += 1;
+                let elapsed = fps_window.elapsed().as_secs_f32();
+                let updated_fps = if elapsed >= 1.0 {
+                    let f = ((*fps_counter as f32) / elapsed).round() as u32;
+                    *fps_counter = 0;
+                    *fps_window = Instant::now();
+                    Some(f)
+                } else {
+                    None
+                };
+
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.remote_width = width;
+                    v.remote_height = height;
+                    if let Some(f) = updated_fps {
+                        v.fps = f;
+                    }
+                    v.latest_frame = Some((seq, color_img));
+                }
+                st.request_repaint();
+            }
+            return ControllerAction::SendAck(seq);
+        }
+        PeerMessage::VideoTiles {
+            seq,
+            frame_width,
+            frame_height,
+            tiles,
+        } => {
+            let expected_len = (frame_width as usize) * (frame_height as usize) * 4;
+            if expected_len > 0 && expected_len <= 160 * 1024 * 1024 {
+                if canvas.width != frame_width
+                    || canvas.height != frame_height
+                    || canvas.rgba.len() != expected_len
+                {
+                    canvas.width = frame_width;
+                    canvas.height = frame_height;
+                    canvas.rgba = vec![0u8; expected_len];
+                }
+                let frame_stride = (frame_width as usize) * 4;
+                for tile in tiles {
+                    if let Ok(dyn_img) = image::load_from_memory(&tile.jpeg_bytes) {
+                        let rgba = dyn_img.to_rgba8();
+                        let tw = rgba.width() as usize;
+                        let th = rgba.height() as usize;
+                        let raw = rgba.as_raw();
+                        let x0 = tile.x as usize;
+                        let y0 = tile.y as usize;
+                        let copy_w = tw.min((frame_width as usize).saturating_sub(x0));
+                        let copy_h = th.min((frame_height as usize).saturating_sub(y0));
+                        let copy_bytes = copy_w * 4;
+                        let src_stride = tw * 4;
+                        for dy in 0..copy_h {
+                            let dst_off = (y0 + dy) * frame_stride + x0 * 4;
+                            let src_off = dy * src_stride;
+                            canvas.rgba[dst_off..dst_off + copy_bytes]
+                                .copy_from_slice(&raw[src_off..src_off + copy_bytes]);
+                        }
+                    }
+                }
+                let color_img = ColorImage::from_rgba_unmultiplied(
+                    [frame_width as usize, frame_height as usize],
+                    &canvas.rgba,
+                );
+                *fps_counter += 1;
+                let elapsed = fps_window.elapsed().as_secs_f32();
+                let updated_fps = if elapsed >= 1.0 {
+                    let f = ((*fps_counter as f32) / elapsed).round() as u32;
+                    *fps_counter = 0;
+                    *fps_window = Instant::now();
+                    Some(f)
+                } else {
+                    None
+                };
+
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.remote_width = frame_width;
+                    v.remote_height = frame_height;
+                    if let Some(f) = updated_fps {
+                        v.fps = f;
+                    }
+                    v.latest_frame = Some((seq, color_img));
+                }
+                st.request_repaint();
+            }
+            return ControllerAction::SendAck(seq);
+        }
+        PeerMessage::LocalOwnerActive { active } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.peer_local_owner_busy = active;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::CloseSession { reason } => {
+            return ControllerAction::Closed(reason);
+        }
+        _ => {}
+    }
+    ControllerAction::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_controlled_session(
+    pc: PendingControlledHandshake,
+    server_host: String,
+    relay_port: u16,
+    relay_token: String,
+    controller_candidates: Vec<String>,
+    force_relay: bool,
+    udp_mux: Arc<UdpMultiplexer>,
+    shared: Arc<Mutex<SharedAppState>>,
+    storage: Arc<StorageManager>,
+) -> ActiveSessionHandle {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (switch_relay_tx, mut switch_relay_rx) = mpsc::unbounded_channel();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<PeerMessage>();
+    let sess_clone = pc.session_id.clone();
+
+    tokio::spawn(async move {
+        let started_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let started_inst = Instant::now();
+        let auth_label = if pc.auth_type_code == "PERMANENT" {
+            "长期验证码"
+        } else {
+            "单次验证码"
+        };
+
+        let (my_device_id, p2p_timeout_ms) = {
+            let mut st = shared.lock().unwrap();
+            st.incoming = Some(IncomingSessionView {
+                controller_name: if pc.from_name.is_empty() {
+                    AppConfig::format_device_id(&pc.from_id)
+                } else {
+                    pc.from_name.clone()
+                },
+                auth_type_label: auth_label.to_string(),
+                link_mode: LinkMode::Negotiating,
+                local_owner_yielding: false,
+                started_at_instant: started_inst,
+            });
+            st.request_repaint();
+            (
+                st.config.device_id.clone(),
+                st.config.p2p_timeout_ms.max(800),
+            )
+        };
+
+        let tag = session_tag_u32(&pc.session_id);
+        let (udp_tx, mut udp_rx) = mpsc::unbounded_channel();
+        udp_mux.routes.write().await.insert(tag, udp_tx);
+
+        let mut established: Option<EstablishedTransport> = None;
+        let mut switched_to_relay = force_relay;
+
+        if !switched_to_relay {
+            let parsed_cands: Vec<SocketAddr> = controller_candidates
+                .iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                .collect();
+
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(p2p_timeout_ms + 500);
+            let mut punch_tick = tokio::time::interval(Duration::from_millis(140));
+            let ping_pkt = build_punch_packet(UDP_PKT_PUNCH_PING, tag);
+            let pong_pkt = build_punch_packet(UDP_PKT_PUNCH_PONG, tag);
+
+            while tokio::time::Instant::now() < deadline {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    Some(_) = switch_relay_rx.recv() => {
+                        switched_to_relay = true;
+                        break;
+                    }
+                    _ = punch_tick.tick() => {
+                        for cand in &parsed_cands {
+                            udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                        }
+                    }
+                    Some((src, pkt)) = udp_rx.recv() => {
+                        if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                            if pkt[2] == UDP_PKT_PUNCH_PING {
+                                udp_mux.send_to_addr(&pong_pkt, src).await;
+                                udp_mux.send_to_addr(&ping_pkt, src).await;
+                            } else if pkt[2] == UDP_PKT_PUNCH_PONG || pkt[2] == UDP_PKT_DATA_CHUNK {
+                                udp_mux.send_to_addr(&pong_pkt, src).await;
+                                info!("Controlled P2P hole punch succeeded <- {}", src);
+                                established = Some(EstablishedTransport::P2p {
+                                    peer_addr: src,
+                                    udp_sock: udp_mux.socket_for(src),
+                                    udp_rx,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if established.is_none() && !*stop_rx.borrow() {
+            let _ = switched_to_relay;
+            match connect_tcp_relay(
+                &server_host,
+                relay_port,
+                &pc.session_id,
+                &my_device_id,
+                "CONTROLLED",
+                &relay_token,
+            )
+            .await
+            {
+                Ok(stream) => {
+                    established = Some(EstablishedTransport::Relay { stream });
+                }
+                Err(e) => {
+                    warn!("Controlled relay fallback failed: {e}");
+                }
+            }
+        }
+
+        let mut transport_label = "未建连".to_string();
+        let mut end_note = "远控会话结束".to_string();
+
+        if let Some(transport) = established {
+            let link_mode = match &transport {
+                EstablishedTransport::P2p { peer_addr, .. } => {
+                    transport_label = "P2P 直连".to_string();
+                    LinkMode::P2pDirect(peer_addr.to_string())
+                }
+                EstablishedTransport::Relay { .. } => {
+                    transport_label = "中继转发".to_string();
+                    LinkMode::TcpRelay
+                }
+            };
+            {
+                let mut st = shared.lock().unwrap();
+                if let Some(inc) = &mut st.incoming {
+                    inc.link_mode = link_mode;
+                }
+                st.request_repaint();
+            }
+
+            end_note = run_controlled_host_loop(
+                tag,
+                transport,
+                pc.cipher,
+                &mut outbound_rx,
+                &mut stop_rx,
+                &shared,
+            )
+            .await;
+        }
+
+        udp_mux.routes.write().await.remove(&tag);
+
+        // Requirement 1: One-time code MUST rotate after a ONE_TIME session ends!
+        let rotated_notice = {
+            let mut st = shared.lock().unwrap();
+            let mut rotated = false;
+            if pc.auth_type_code == "ONE_TIME" {
+                st.config.rotate_one_time_code();
+                let _ = storage.save_config(&st.config);
+                rotated = true;
+            }
+            st.incoming = None;
+            rotated
+        };
+
+        let ended_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let rec = ControlRecord {
+            id: Uuid::new_v4().to_string(),
+            direction: "INCOMING".to_string(),
+            peer_device_id: pc.from_id,
+            peer_device_name: pc.from_name,
+            transport_mode: transport_label,
+            auth_type: auth_label.to_string(),
+            started_at: started_wall,
+            ended_at: ended_wall,
+            duration_sec: started_inst.elapsed().as_secs(),
+            result_note: if rotated_notice {
+                format!("{end_note}（单次验证码已自动刷新）")
+            } else {
+                end_note
+            },
+        };
+        let updated = storage.append_history(rec);
+        {
+            let mut st = shared.lock().unwrap();
+            st.history = updated;
+            if rotated_notice {
+                st.push_toast("远控已结束，本机单次验证码已自动更新");
+            } else {
+                st.request_repaint();
+            }
+        }
+    });
+
+    ActiveSessionHandle {
+        session_id: sess_clone,
+        stop_tx,
+        switch_relay_tx,
+        outbound_tx,
+    }
+}
+
+async fn send_udp_fragmented(
+    udp_sock: &UdpSocket,
+    peer_addr: SocketAddr,
+    session_tag: u32,
+    udp_seq: &mut u32,
+    encrypted: &[u8],
+) {
+    let packets = fragment_udp_payload(session_tag, *udp_seq, encrypted);
+    *udp_seq = udp_seq.wrapping_add(1);
+    let large_burst = packets.len() > 24;
+    for (i, pkt) in packets.iter().enumerate() {
+        let _ = udp_sock.send_to(pkt, peer_addr).await;
+        if large_burst && (i & 15) == 15 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+async fn run_controlled_host_loop(
+    session_tag: u32,
+    transport: EstablishedTransport,
+    cipher: Arc<SessionCipher>,
+    outbound_rx: &mut mpsc::UnboundedReceiver<PeerMessage>,
+    stop_rx: &mut watch::Receiver<bool>,
+    shared: &Arc<Mutex<SharedAppState>>,
+) -> String {
+    let mut preset = ImageQualityPreset::Balanced;
+    let mut capture_pipe = FrameCapturePipeline::new();
+    let mut frame_seq: u32 = 1;
+    let mut last_sent_seq: u32 = 0;
+    let mut last_acked_seq: u32 = 0;
+    let mut last_frame_sent_at = Instant::now();
+    let mut udp_seq: u32 = 1;
+    let mut last_owner_busy = false;
+    let mut force_keyframe = true;
+
+    let mut guard_timer = tokio::time::interval(Duration::from_millis(45));
+    guard_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    match transport {
+        EstablishedTransport::P2p {
+            peer_addr,
+            udp_sock,
+            mut udp_rx,
+        } => {
+            // Non-relay P2P direct mode: unlock high frame rate (default 60 FPS, 16ms cadence)
+            const P2P_MAX_IN_FLIGHT_FRAMES: u32 = 3;
+            let mut target_fps: u8 = 60;
+            let mut frame_timer =
+                tokio::time::interval(Duration::from_millis((1000 / target_fps as u64).max(16)));
+            frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let mut assembler = UdpChunkAssembler::new();
+            let mut last_recv = Instant::now();
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => return "被控端结束会话".to_string(),
+                    _ = guard_timer.tick() => {
+                        let (prio_enabled, hold_ms) = {
+                            let st = shared.lock().unwrap();
+                            (st.config.local_input_priority, st.config.local_priority_hold_ms)
+                        };
+                        let busy = prio_enabled && poll_local_user_activity(hold_ms);
+                        if busy != last_owner_busy {
+                            last_owner_busy = busy;
+                            {
+                                let mut st = shared.lock().unwrap();
+                                if let Some(inc) = &mut st.incoming {
+                                    inc.local_owner_yielding = busy;
+                                }
+                                st.request_repaint();
+                            }
+                            let notify = PeerMessage::LocalOwnerActive { active: busy };
+                            if let Ok(plain) = serde_json::to_vec(&notify) {
+                                if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                    send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
+                                }
+                            }
+                        }
+                    }
+                    _ = frame_timer.tick() => {
+                        if last_recv.elapsed() > Duration::from_secs(15) {
+                            return "主控端心跳超时".to_string();
+                        }
+                        let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= P2P_MAX_IN_FLIGHT_FRAMES
+                            && last_frame_sent_at.elapsed() < Duration::from_millis(450)
+                        {
+                            continue;
+                        }
+                        let cap_preset = preset;
+                        let need_kf = force_keyframe;
+                        if let Ok(Some(captured)) = capture_pipe.capture_frame(cap_preset, need_kf) {
+                            force_keyframe = false;
+                            let cur_seq = frame_seq;
+                            let vmsg = match captured {
+                                CapturedFrame::Full { width, height, jpeg_bytes } => PeerMessage::VideoFrame {
+                                    seq: cur_seq,
+                                    width,
+                                    height,
+                                    jpeg_bytes,
+                                },
+                                CapturedFrame::Tiles { frame_width, frame_height, tiles } => PeerMessage::VideoTiles {
+                                    seq: cur_seq,
+                                    frame_width,
+                                    frame_height,
+                                    tiles,
+                                },
+                            };
+                            frame_seq = frame_seq.wrapping_add(1);
+                            if let Ok(plain) = vmsg.encode_wire() {
+                                if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                    send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
+                                    last_sent_seq = cur_seq;
+                                    last_frame_sent_at = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                    Some(out_msg) = outbound_rx.recv() => {
+                        let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
+                            if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
+                            }
+                        }
+                        if is_close {
+                            return "被控端主动断开".to_string();
+                        }
+                    }
+                    Some((_src, pkt)) = udp_rx.recv() => {
+                        last_recv = Instant::now();
+                        if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC && pkt[2] == UDP_PKT_PUNCH_PING {
+                            let pong = build_punch_packet(UDP_PKT_PUNCH_PONG, session_tag);
+                            let _ = udp_sock.send_to(&pong, peer_addr).await;
+                            continue;
+                        }
+                        if let Some(enc_full) = assembler.feed(&pkt) {
+                            let mut next_fps = target_fps;
+                            match process_controlled_command(
+                                &enc_full,
+                                &cipher,
+                                last_owner_busy,
+                                &mut preset,
+                                &mut next_fps,
+                                &mut force_keyframe,
+                                &mut last_acked_seq,
+                            ) {
+                                ControlledAction::None => {}
+                                ControlledAction::SendReply(reply) => {
+                                    if let Ok(plain) = serde_json::to_vec(&reply) {
+                                        if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                            send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
+                                        }
+                                    }
+                                }
+                                ControlledAction::Closed(reason) => return reason,
+                            }
+                            if next_fps != target_fps {
+                                target_fps = next_fps;
+                                let ms = (1000 / target_fps.clamp(15, 60) as u64).max(16);
+                                frame_timer = tokio::time::interval(Duration::from_millis(ms));
+                                frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        EstablishedTransport::Relay { stream } => {
+            const RELAY_MAX_IN_FLIGHT_FRAMES: u32 = 2;
+            let mut relay_fps: u8 = 22;
+            let mut frame_timer = tokio::time::interval(Duration::from_millis(45));
+            frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let (mut r_read, mut r_write) = stream.into_split();
+            let (relay_in_tx, mut relay_in_rx) = mpsc::channel::<Vec<u8>>(64);
+            let relay_reader_task = tokio::spawn(async move {
+                while let Ok(frame) = read_raw_frame(&mut r_read, MAX_RELAY_FRAME_LEN).await {
+                    if relay_in_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            let exit_reason = loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break "被控端结束会话".to_string(),
+                    _ = guard_timer.tick() => {
+                        let (prio_enabled, hold_ms) = {
+                            let st = shared.lock().unwrap();
+                            (st.config.local_input_priority, st.config.local_priority_hold_ms)
+                        };
+                        let busy = prio_enabled && poll_local_user_activity(hold_ms);
+                        if busy != last_owner_busy {
+                            last_owner_busy = busy;
+                            {
+                                let mut st = shared.lock().unwrap();
+                                if let Some(inc) = &mut st.incoming {
+                                    inc.local_owner_yielding = busy;
+                                }
+                                st.request_repaint();
+                            }
+                            let notify = PeerMessage::LocalOwnerActive { active: busy };
+                            if let Ok(plain) = serde_json::to_vec(&notify) {
+                                if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                    let _ = write_raw_frame(&mut r_write, &enc).await;
+                                }
+                            }
+                        }
+                    }
+                    _ = frame_timer.tick() => {
+                        let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= RELAY_MAX_IN_FLIGHT_FRAMES
+                            && last_frame_sent_at.elapsed() < Duration::from_millis(1200)
+                        {
+                            continue;
+                        }
+                        let need_kf = force_keyframe;
+                        if let Ok(Some(captured)) = capture_pipe.capture_frame(preset, need_kf) {
+                            force_keyframe = false;
+                            let cur_seq = frame_seq;
+                            let vmsg = match captured {
+                                CapturedFrame::Full { width, height, jpeg_bytes } => PeerMessage::VideoFrame {
+                                    seq: cur_seq,
+                                    width,
+                                    height,
+                                    jpeg_bytes,
+                                },
+                                CapturedFrame::Tiles { frame_width, frame_height, tiles } => PeerMessage::VideoTiles {
+                                    seq: cur_seq,
+                                    frame_width,
+                                    frame_height,
+                                    tiles,
+                                },
+                            };
+                            frame_seq = frame_seq.wrapping_add(1);
+                            if let Ok(plain) = vmsg.encode_wire() {
+                                if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                    if write_raw_frame(&mut r_write, &enc).await.is_err() {
+                                        break "中继通道已断开".to_string();
+                                    }
+                                    last_sent_seq = cur_seq;
+                                    last_frame_sent_at = Instant::now();
+                                }
+                            }
+                        }
+                    }
+                    Some(out_msg) = outbound_rx.recv() => {
+                        let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
+                            if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                let _ = write_raw_frame(&mut r_write, &enc).await;
+                            }
+                        }
+                        if is_close {
+                            break "被控端主动断开".to_string();
+                        }
+                    }
+                    frame_opt = relay_in_rx.recv() => {
+                        let Some(enc_full) = frame_opt else {
+                            break "主控端已断开中继".to_string();
+                        };
+                        match process_controlled_command(
+                            &enc_full,
+                            &cipher,
+                            last_owner_busy,
+                            &mut preset,
+                            &mut relay_fps,
+                            &mut force_keyframe,
+                            &mut last_acked_seq,
+                        ) {
+                            ControlledAction::None => {}
+                            ControlledAction::SendReply(reply) => {
+                                if let Ok(plain) = serde_json::to_vec(&reply) {
+                                    if let Ok(enc) = cipher.encrypt(2, &plain) {
+                                        let _ = write_raw_frame(&mut r_write, &enc).await;
+                                    }
+                                }
+                            }
+                            ControlledAction::Closed(reason) => break reason,
+                        }
+                    }
+                }
+            };
+            relay_reader_task.abort();
+            exit_reason
+        }
+    }
+}
+
+enum ControlledAction {
+    None,
+    SendReply(PeerMessage),
+    Closed(String),
+}
+
+fn process_controlled_command(
+    enc_full: &[u8],
+    cipher: &SessionCipher,
+    local_owner_busy: bool,
+    preset: &mut ImageQualityPreset,
+    target_fps: &mut u8,
+    force_keyframe: &mut bool,
+    last_acked_seq: &mut u32,
+) -> ControlledAction {
+    let Ok(plain) = cipher.decrypt(enc_full) else {
+        return ControlledAction::None;
+    };
+    let Some(msg) = PeerMessage::decode_wire(&plain) else {
+        return ControlledAction::None;
+    };
+
+    match msg {
+        PeerMessage::Ping { sent_ms } => ControlledAction::SendReply(PeerMessage::Pong { sent_ms }),
+        PeerMessage::FrameAck { seq } => {
+            if seq > *last_acked_seq {
+                *last_acked_seq = seq;
+            }
+            ControlledAction::None
+        }
+        PeerMessage::SetQuality { preset: new_preset } => {
+            *preset = new_preset;
+            *force_keyframe = true;
+            ControlledAction::None
+        }
+        PeerMessage::SetFrameRate { max_fps } => {
+            *target_fps = max_fps.clamp(15, 60);
+            ControlledAction::None
+        }
+        PeerMessage::CloseSession { reason } => ControlledAction::Closed(reason),
+        // Requirement 4: Ignore controller mouse/keyboard when controlled PC's local user is active!
+        PeerMessage::PointerMove { norm_x, norm_y } => {
+            if !local_owner_busy {
+                apply_pointer_move(norm_x, norm_y);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::PointerButton {
+            norm_x,
+            norm_y,
+            button,
+            pressed,
+        } => {
+            if !local_owner_busy {
+                apply_pointer_button(norm_x, norm_y, button, pressed);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::PointerWheel { delta_y } => {
+            if !local_owner_busy {
+                apply_pointer_wheel(delta_y);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::KeyAction { vk_code, pressed } => {
+            if !local_owner_busy {
+                apply_key_action(vk_code, pressed);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::TextInput { text } => {
+            if !local_owner_busy {
+                apply_text_input(&text);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::SendCtrlAltDel => {
+            if let Err(err) = trigger_ctrl_alt_del() {
+                warn!("SendCtrlAltDel ignored: {err}");
+            }
+            ControlledAction::None
+        }
+        _ => ControlledAction::None,
+    }
+}

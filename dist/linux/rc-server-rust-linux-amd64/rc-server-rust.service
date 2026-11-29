@@ -1,0 +1,19 @@
+[Unit]
+Description=RemoteControl Signaling and Relay Server (Rust Static Edition)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rc-server-rust
+Environment="RC_BIND_HOST=0.0.0.0"
+Environment="RC_SIGNAL_PORT=21116"
+Environment="RC_RELAY_PORT=21117"
+Environment="RC_HTTP_PORT=21115"
+Environment="RC_RELAY_SECRET=change-me-in-production"
+ExecStart=/opt/rc-server-rust/rc-server-rust
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

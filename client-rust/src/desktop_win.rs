@@ -1,0 +1,948 @@
+use egui::Key;
+use image::codecs::jpeg::JpegEncoder;
+use image::{ColorType, ImageEncoder};
+use std::hash::{Hash, Hasher};
+use std::collections::hash_map::DefaultHasher;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::ImageQualityPreset;
+use crate::protocol::VideoTile;
+
+static LAST_LOCAL_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_PHYS_MOUSE_X: AtomicI32 = AtomicI32::new(i32::MIN);
+static LAST_PHYS_MOUSE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+
+const RC_SYNTHETIC_EXTRA_INFO: usize = 0x5243_5359;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+mod imp {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::Once;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
+    };
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
+        GetSystemMetrics, GetWindowRect, GetWindowTextW, SetWindowsHookExW, SystemParametersInfoW,
+        TranslateMessage, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
+        LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    };
+
+    const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_VALUE_NAME: &str = "RemoteControlClient";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn init_dpi_awareness() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
+    pub fn screen_dimensions() -> (u32, u32) {
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+            let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+            (w, h)
+        }
+    }
+
+    /// Returns the primary monitor's usable desktop work area `(left, top, right, bottom)`
+    /// in physical pixels (automatically excluding the Windows taskbar).
+    pub fn desktop_work_area() -> (i32, i32, i32, i32) {
+        unsafe {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                &mut rc as *mut RECT as *mut core::ffi::c_void,
+                0,
+            ) != 0
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                return (rc.left, rc.top, rc.right, rc.bottom);
+            }
+            let (w, h) = screen_dimensions();
+            (0, 0, w as i32, (h as i32 - 48).max(200))
+        }
+    }
+
+    pub fn get_autostart_enabled() -> bool {
+        unsafe {
+            let subkey = to_wide_null(RUN_SUBKEY);
+            let val_name = to_wide_null(RUN_VALUE_NAME);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                return false;
+            }
+            let status = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let _ = RegCloseKey(hkey);
+            status == 0
+        }
+    }
+
+    pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
+        unsafe {
+            let subkey = to_wide_null(RUN_SUBKEY);
+            let val_name = to_wide_null(RUN_VALUE_NAME);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            ) != 0
+            {
+                return Err("无法打开 Windows 注册表启动项".to_string());
+            }
+
+            let res = if enable {
+                let exe_path = std::env::current_exe()
+                    .map_err(|e| format!("获取程序路径失败: {e}"))?;
+                let cmd = format!("\"{}\" --autostart", exe_path.display());
+                let wide_cmd = to_wide_null(&cmd);
+                let byte_len = (wide_cmd.len() * 2) as u32;
+                let code = RegSetValueExW(
+                    hkey,
+                    val_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide_cmd.as_ptr() as *const u8,
+                    byte_len,
+                );
+                if code == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("写入注册表自启动失败 (code={code})"))
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+                Ok(())
+            };
+
+            let _ = RegCloseKey(hkey);
+            res
+        }
+    }
+
+    fn is_foreground_local_viewer() -> bool {
+        unsafe {
+            let hwnd: HWND = GetForegroundWindow();
+            if hwnd.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return false;
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            title.starts_with("远控视窗 - ")
+        }
+    }
+
+    static INPUT_HOOKS_INIT: Once = Once::new();
+
+    unsafe extern "system" fn mouse_ll_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            let is_injected = (info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
+                || info.dwExtraInfo == RC_SYNTHETIC_EXTRA_INFO;
+            if !is_injected && !is_foreground_local_viewer() {
+                let msg = wparam as u32;
+                let triggered = if msg == WM_MOUSEMOVE {
+                    let prev_x = LAST_PHYS_MOUSE_X.swap(info.pt.x, Ordering::Relaxed);
+                    let prev_y = LAST_PHYS_MOUSE_Y.swap(info.pt.y, Ordering::Relaxed);
+                    if prev_x == i32::MIN || prev_y == i32::MIN {
+                        false
+                    } else {
+                        (info.pt.x - prev_x).abs() >= 3 || (info.pt.y - prev_y).abs() >= 3
+                    }
+                } else {
+                    matches!(
+                        msg,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL
+                    )
+                };
+                if triggered {
+                    LAST_LOCAL_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    unsafe extern "system" fn keyboard_ll_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 && lparam != 0 {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let is_injected = (info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+                || info.dwExtraInfo == RC_SYNTHETIC_EXTRA_INFO;
+            if !is_injected && !is_foreground_local_viewer() {
+                let msg = wparam as u32;
+                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                    LAST_LOCAL_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    fn ensure_local_input_hooks_started() {
+        INPUT_HOOKS_INIT.call_once(|| {
+            std::thread::spawn(|| unsafe {
+                let _h_mouse = SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(mouse_ll_proc),
+                    std::ptr::null_mut(),
+                    0,
+                );
+                let _h_kbd = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(keyboard_ll_proc),
+                    std::ptr::null_mut(),
+                    0,
+                );
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+        });
+    }
+
+    /// Checks whether genuine local physical mouse/keyboard input occurred within `hold_ms`.
+    /// Uses WH_MOUSE_LL / WH_KEYBOARD_LL with LLMHF_INJECTED / LLKHF_INJECTED & dwExtraInfo filtering
+    /// so synthetic remote-control SendInput events NEVER trigger false local-priority lockouts.
+    pub fn poll_local_user_activity(hold_ms: u64) -> bool {
+        ensure_local_input_hooks_started();
+        let last_ms = LAST_LOCAL_ACTIVITY_MS.load(Ordering::Relaxed);
+        last_ms > 0 && now_ms().saturating_sub(last_ms) < hold_ms
+    }
+
+    pub fn apply_pointer_move_direct(norm_x: f32, norm_y: f32) {
+        let clamped_x = norm_x.clamp(0.0, 1.0);
+        let clamped_y = norm_y.clamp(0.0, 1.0);
+        let abs_x = (clamped_x * 65535.0).round() as i32;
+        let abs_y = (clamped_y * 65535.0).round() as i32;
+
+        unsafe {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: abs_x,
+                        dy: abs_y,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn apply_pointer_button_direct(norm_x: f32, norm_y: f32, button: u8, pressed: bool) {
+        apply_pointer_move_direct(norm_x, norm_y);
+        let flag = match (button, pressed) {
+            (0, true) => MOUSEEVENTF_LEFTDOWN,
+            (0, false) => MOUSEEVENTF_LEFTUP,
+            (1, true) => MOUSEEVENTF_RIGHTDOWN,
+            (1, false) => MOUSEEVENTF_RIGHTUP,
+            (2, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (2, false) => MOUSEEVENTF_MIDDLEUP,
+            _ => return,
+        };
+        unsafe {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: flag,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn apply_pointer_wheel_direct(delta_y: i32) {
+        unsafe {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: delta_y as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn is_extended_vk(vk_code: u16) -> bool {
+        matches!(
+            vk_code,
+            0x21..=0x28 // PageUp, PageDown, End, Home, Left, Up, Right, Down
+                | 0x2D  // Insert
+                | 0x2E  // Delete
+                | 0x5B  // LWin
+                | 0x5C  // RWin
+                | 0x5D  // Apps
+                | 0xA3  // RControl
+                | 0xA5  // RMenu
+                | 0x6F  // Divide
+        )
+    }
+
+    pub fn apply_key_action_direct(vk_code: u16, pressed: bool) {
+        if vk_code == 0 {
+            return;
+        }
+        unsafe {
+            let scan = MapVirtualKeyW(vk_code as u32, MAPVK_VK_TO_VSC) as u16;
+            let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
+            if is_extended_vk(vk_code) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk_code,
+                        wScan: scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            };
+            let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn apply_text_input_direct(text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            });
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
+                    },
+                },
+            });
+        }
+        if !inputs.is_empty() {
+            unsafe {
+                let _ = SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+        }
+    }
+
+    pub fn capture_screen_rgb_direct(max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        unsafe {
+            let (src_w, src_h) = screen_dimensions();
+            let hdc_screen = GetDC(std::ptr::null_mut());
+            if hdc_screen.is_null() {
+                return Err("获取屏幕 DC 失败".to_string());
+            }
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            if hdc_mem.is_null() {
+                let _ = ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return Err("创建内存 DC 失败".to_string());
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: src_w as i32,
+                    biHeight: -(src_h as i32), // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+
+            let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(
+                hdc_mem,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            if hbm.is_null() || bits_ptr.is_null() {
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(std::ptr::null_mut(), hdc_screen);
+                return Err("创建位图缓冲失败".to_string());
+            }
+
+            let old_obj = SelectObject(hdc_mem, hbm);
+            let ok = BitBlt(
+                hdc_mem,
+                0,
+                0,
+                src_w as i32,
+                src_h as i32,
+                hdc_screen,
+                0,
+                0,
+                SRCCOPY | CAPTUREBLT,
+            );
+
+            let mut cursor_pt = POINT { x: -1, y: -1 };
+            let _ = GetCursorPos(&mut cursor_pt);
+            let _ = GetWindowRect(GetForegroundWindow(), &mut RECT { left: 0, top: 0, right: 0, bottom: 0 });
+
+            let res = if ok != 0 {
+                let byte_len = (src_w as usize) * (src_h as usize) * 4;
+                let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+
+                let (dst_w, dst_h) = if src_w > max_width && max_width > 0 {
+                    let ratio = max_width as f64 / src_w as f64;
+                    let h = ((src_h as f64) * ratio).round().max(1.0) as u32;
+                    (max_width, h)
+                } else {
+                    (src_w, src_h)
+                };
+
+                let mut rgb = vec![0u8; (dst_w as usize) * (dst_h as usize) * 3];
+                if dst_w == src_w && dst_h == src_h {
+                    for (i, px) in bgra.chunks_exact(4).enumerate() {
+                        let o = i * 3;
+                        rgb[o] = px[2];
+                        rgb[o + 1] = px[1];
+                        rgb[o + 2] = px[0];
+                    }
+                } else {
+                    for y in 0..dst_h {
+                        let sy = ((y as u64 * src_h as u64) / dst_h as u64) as usize;
+                        let src_row = sy * (src_w as usize) * 4;
+                        let dst_row = (y as usize) * (dst_w as usize) * 3;
+                        for x in 0..dst_w {
+                            let sx = ((x as u64 * src_w as u64) / dst_w as u64) as usize;
+                            let s_idx = src_row + sx * 4;
+                            let d_idx = dst_row + (x as usize) * 3;
+                            rgb[d_idx] = bgra[s_idx + 2];
+                            rgb[d_idx + 1] = bgra[s_idx + 1];
+                            rgb[d_idx + 2] = bgra[s_idx];
+                        }
+                    }
+                }
+
+                // Draw remote cursor dot so controller sees controlled cursor position clearly
+                if cursor_pt.x >= 0 && cursor_pt.y >= 0 {
+                    let cx = ((cursor_pt.x as u64 * dst_w as u64) / src_w.max(1) as u64) as i32;
+                    let cy = ((cursor_pt.y as u64 * dst_h as u64) / src_h.max(1) as u64) as i32;
+                    for dy in -4..=4i32 {
+                        for dx in -4..=4i32 {
+                            let dist2 = dx * dx + dy * dy;
+                            if dist2 <= 16 {
+                                let px = cx + dx;
+                                let py = cy + dy;
+                                if px >= 0 && py >= 0 && (px as u32) < dst_w && (py as u32) < dst_h {
+                                    let idx = ((py as usize) * (dst_w as usize) + (px as usize)) * 3;
+                                    if dist2 >= 9 {
+                                        rgb[idx] = 255;
+                                        rgb[idx + 1] = 255;
+                                        rgb[idx + 2] = 255;
+                                    } else {
+                                        rgb[idx] = 255;
+                                        rgb[idx + 1] = 75;
+                                        rgb[idx + 2] = 50;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Ok((dst_w, dst_h, rgb))
+            } else {
+                Err("屏幕图像采样失败".to_string())
+            };
+
+            let _ = SelectObject(hdc_mem, old_obj);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc_mem);
+            let _ = ReleaseDC(std::ptr::null_mut(), hdc_screen);
+            res
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod imp {
+    pub fn init_dpi_awareness() {}
+    pub fn screen_dimensions() -> (u32, u32) {
+        (1920, 1080)
+    }
+    pub fn desktop_work_area() -> (i32, i32, i32, i32) {
+        (0, 0, 1920, 1032)
+    }
+    pub fn get_autostart_enabled() -> bool {
+        false
+    }
+    pub fn set_autostart_enabled(_enable: bool) -> Result<(), String> {
+        Err("当前仅支持 Windows 10+ 注册表开机启动".to_string())
+    }
+    pub fn poll_local_user_activity(_hold_ms: u64) -> bool {
+        false
+    }
+    pub fn apply_pointer_move_direct(_norm_x: f32, _norm_y: f32) {}
+    pub fn apply_pointer_button_direct(_norm_x: f32, _norm_y: f32, _button: u8, _pressed: bool) {}
+    pub fn apply_pointer_wheel_direct(_delta_y: i32) {}
+    pub fn apply_key_action_direct(_vk_code: u16, _pressed: bool) {}
+    pub fn apply_text_input_direct(_text: &str) {}
+    pub fn capture_screen_rgb_direct(_max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        Err("当前仅实现 Windows 桌面采集".to_string())
+    }
+}
+
+pub use imp::{
+    apply_key_action_direct, apply_pointer_button_direct, apply_pointer_move_direct,
+    apply_pointer_wheel_direct, apply_text_input_direct, capture_screen_rgb_direct,
+    desktop_work_area, get_autostart_enabled, init_dpi_awareness, poll_local_user_activity,
+    screen_dimensions, set_autostart_enabled,
+};
+
+/// Captures the active desktop (delegating to the LocalSystem Winlogon agent when running,
+/// and falling back seamlessly to direct GDI capture in portable mode).
+pub fn capture_screen_rgb(max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    if let Some(res) = crate::service_win::try_capture_screen_rgb(max_width) {
+        return res;
+    }
+    capture_screen_rgb_direct(max_width)
+}
+
+pub fn apply_pointer_move(norm_x: f32, norm_y: f32) {
+    if !crate::service_win::try_pointer_move(norm_x, norm_y) {
+        apply_pointer_move_direct(norm_x, norm_y);
+    }
+}
+
+pub fn apply_pointer_button(norm_x: f32, norm_y: f32, button: u8, pressed: bool) {
+    if !crate::service_win::try_pointer_button(norm_x, norm_y, button, pressed) {
+        apply_pointer_button_direct(norm_x, norm_y, button, pressed);
+    }
+}
+
+pub fn apply_pointer_wheel(delta_y: i32) {
+    if !crate::service_win::try_pointer_wheel(delta_y) {
+        apply_pointer_wheel_direct(delta_y);
+    }
+}
+
+pub fn apply_key_action(vk_code: u16, pressed: bool) {
+    if !crate::service_win::try_key_action(vk_code, pressed) {
+        apply_key_action_direct(vk_code, pressed);
+    }
+}
+
+pub fn apply_text_input(text: &str) {
+    if !crate::service_win::try_text_input(text) {
+        apply_text_input_direct(text);
+    }
+}
+
+pub fn trigger_ctrl_alt_del() -> Result<(), String> {
+    crate::service_win::try_send_sas()
+}
+
+pub enum CapturedFrame {
+    Full {
+        width: u32,
+        height: u32,
+        jpeg_bytes: Vec<u8>,
+    },
+    Tiles {
+        frame_width: u32,
+        frame_height: u32,
+        tiles: Vec<VideoTile>,
+    },
+}
+
+const TILE_SIZE: u32 = 128;
+
+pub struct FrameCapturePipeline {
+    prev_w: u32,
+    prev_h: u32,
+    prev_tile_hashes: Vec<u64>,
+    unchanged_streak: u32,
+}
+
+impl FrameCapturePipeline {
+    pub fn new() -> Self {
+        Self {
+            prev_w: 0,
+            prev_h: 0,
+            prev_tile_hashes: Vec::new(),
+            unchanged_streak: 0,
+        }
+    }
+
+    fn hash_tile(rgb: &[u8], frame_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        let stride = (frame_w as usize) * 3;
+        let row_len = (tw as usize) * 3;
+        for dy in 0..th {
+            let row = ((y0 + dy) as usize) * stride + (x0 as usize) * 3;
+            rgb[row..row + row_len].hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn encode_rgb_rect_jpeg(
+        rgb: &[u8],
+        frame_w: u32,
+        x0: u32,
+        y0: u32,
+        rw: u32,
+        rh: u32,
+        quality: u8,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        let row_bytes = (rw as usize) * 3;
+        let frame_stride = (frame_w as usize) * 3;
+        scratch.clear();
+        scratch.reserve(row_bytes * (rh as usize));
+        for dy in 0..rh {
+            let src_start = ((y0 + dy) as usize) * frame_stride + (x0 as usize) * 3;
+            scratch.extend_from_slice(&rgb[src_start..src_start + row_bytes]);
+        }
+        let mut jpeg_buf = Vec::with_capacity(8 * 1024);
+        let encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality);
+        encoder
+            .write_image(scratch, rw, rh, ColorType::Rgb8.into())
+            .map_err(|e| format!("图块 JPEG 编码失败: {e}"))?;
+        Ok(jpeg_buf)
+    }
+
+    /// Captures the screen and emits either a full keyframe (`CapturedFrame::Full`) or
+    /// compact row-merged dirty tiles (`CapturedFrame::Tiles`). Returns `Ok(None)` when static.
+    pub fn capture_frame(
+        &mut self,
+        preset: ImageQualityPreset,
+        force_keyframe: bool,
+    ) -> Result<Option<CapturedFrame>, String> {
+        let (w, h, rgb) = capture_screen_rgb(preset.max_width())?;
+        self.encode_rgb_frame(w, h, &rgb, preset.jpeg_quality(), force_keyframe)
+    }
+
+    pub fn encode_rgb_frame(
+        &mut self,
+        w: u32,
+        h: u32,
+        rgb: &[u8],
+        quality: u8,
+        force_keyframe: bool,
+    ) -> Result<Option<CapturedFrame>, String> {
+        let cols = (w + TILE_SIZE - 1) / TILE_SIZE;
+        let rows = (h + TILE_SIZE - 1) / TILE_SIZE;
+        let total_tiles = (cols * rows) as usize;
+
+        let mut cur_hashes = Vec::with_capacity(total_tiles);
+        for ty in 0..rows {
+            let y0 = ty * TILE_SIZE;
+            let th = (h - y0).min(TILE_SIZE);
+            for tx in 0..cols {
+                let x0 = tx * TILE_SIZE;
+                let tw = (w - x0).min(TILE_SIZE);
+                cur_hashes.push(Self::hash_tile(rgb, w, x0, y0, tw, th));
+            }
+        }
+
+        let need_full = force_keyframe
+            || w != self.prev_w
+            || h != self.prev_h
+            || self.prev_tile_hashes.len() != total_tiles;
+
+        if !need_full {
+            let mut dirty_count = 0usize;
+            for i in 0..total_tiles {
+                if cur_hashes[i] != self.prev_tile_hashes[i] {
+                    dirty_count += 1;
+                }
+            }
+            if dirty_count == 0 {
+                if self.unchanged_streak < 25 {
+                    self.unchanged_streak += 1;
+                    return Ok(None);
+                }
+                self.unchanged_streak = 0;
+                return Ok(None);
+            }
+
+            // If < 55% of tiles changed, send compact row-merged dirty tiles (huge bandwidth savings)
+            if dirty_count * 100 < total_tiles * 55 {
+                let mut tiles = Vec::new();
+                let mut scratch = Vec::new();
+                for ty in 0..rows {
+                    let y0 = ty * TILE_SIZE;
+                    let th = (h - y0).min(TILE_SIZE);
+                    let mut tx = 0u32;
+                    while tx < cols {
+                        let idx = (ty * cols + tx) as usize;
+                        if cur_hashes[idx] == self.prev_tile_hashes[idx] {
+                            tx += 1;
+                            continue;
+                        }
+                        let run_start = tx;
+                        while tx < cols && cur_hashes[(ty * cols + tx) as usize] != self.prev_tile_hashes[(ty * cols + tx) as usize] {
+                            tx += 1;
+                        }
+                        let x0 = run_start * TILE_SIZE;
+                        let x1 = (tx * TILE_SIZE).min(w);
+                        let rw = x1 - x0;
+                        let jpeg_bytes = Self::encode_rgb_rect_jpeg(
+                            rgb,
+                            w,
+                            x0,
+                            y0,
+                            rw,
+                            th,
+                            quality,
+                            &mut scratch,
+                        )?;
+                        tiles.push(VideoTile {
+                            x: x0 as u16,
+                            y: y0 as u16,
+                            w: rw as u16,
+                            h: th as u16,
+                            jpeg_bytes,
+                        });
+                    }
+                }
+                self.prev_tile_hashes = cur_hashes;
+                self.unchanged_streak = 0;
+                return Ok(Some(CapturedFrame::Tiles {
+                    frame_width: w,
+                    frame_height: h,
+                    tiles,
+                }));
+            }
+        }
+
+        // Full keyframe
+        self.prev_w = w;
+        self.prev_h = h;
+        self.prev_tile_hashes = cur_hashes;
+        self.unchanged_streak = 0;
+
+        let mut jpeg_buf = Vec::with_capacity(64 * 1024);
+        let encoder = JpegEncoder::new_with_quality(&mut jpeg_buf, quality);
+        encoder
+            .write_image(rgb, w, h, ColorType::Rgb8.into())
+            .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+
+        Ok(Some(CapturedFrame::Full {
+            width: w,
+            height: h,
+            jpeg_bytes: jpeg_buf,
+        }))
+    }
+}
+
+pub fn egui_key_to_win_vk(key: Key) -> Option<u16> {
+    let vk = match key {
+        Key::Backspace => 0x08,
+        Key::Tab => 0x09,
+        Key::Enter => 0x0D,
+        Key::Escape => 0x1B,
+        Key::Space => 0x20,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::End => 0x23,
+        Key::Home => 0x24,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowUp => 0x26,
+        Key::ArrowRight => 0x27,
+        Key::ArrowDown => 0x28,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Num0 => 0x30,
+        Key::Num1 => 0x31,
+        Key::Num2 => 0x32,
+        Key::Num3 => 0x33,
+        Key::Num4 => 0x34,
+        Key::Num5 => 0x35,
+        Key::Num6 => 0x36,
+        Key::Num7 => 0x37,
+        Key::Num8 => 0x38,
+        Key::Num9 => 0x39,
+        Key::A => 0x41,
+        Key::B => 0x42,
+        Key::C => 0x43,
+        Key::D => 0x44,
+        Key::E => 0x45,
+        Key::F => 0x46,
+        Key::G => 0x47,
+        Key::H => 0x48,
+        Key::I => 0x49,
+        Key::J => 0x4A,
+        Key::K => 0x4B,
+        Key::L => 0x4C,
+        Key::M => 0x4D,
+        Key::N => 0x4E,
+        Key::O => 0x4F,
+        Key::P => 0x50,
+        Key::Q => 0x51,
+        Key::R => 0x52,
+        Key::S => 0x53,
+        Key::T => 0x54,
+        Key::U => 0x55,
+        Key::V => 0x56,
+        Key::W => 0x57,
+        Key::X => 0x58,
+        Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::Minus => 0xBD,
+        Key::Equals | Key::Plus => 0xBB,
+        Key::OpenBracket => 0xDB,
+        Key::CloseBracket => 0xDD,
+        Key::Backslash | Key::Pipe => 0xDC,
+        Key::Semicolon | Key::Colon => 0xBA,
+        Key::Quote => 0xDE,
+        Key::Comma => 0xBC,
+        Key::Period => 0xBE,
+        Key::Slash | Key::Questionmark => 0xBF,
+        Key::Backtick => 0xC0,
+        _ => return None,
+    };
+    Some(vk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_pipeline_full_and_tiles_work() {
+        let mut pipe = FrameCapturePipeline::new();
+        let (w, h) = (512u32, 256u32);
+        let mut rgb = vec![40u8; (w * h * 3) as usize];
+
+        // 1. First frame must be Full
+        let f1 = pipe.encode_rgb_frame(w, h, &rgb, 75, true).unwrap();
+        assert!(matches!(f1, Some(CapturedFrame::Full { width: 512, height: 256, .. })));
+
+        // 2. Identical frame must return None (0 bandwidth)
+        let f2 = pipe.encode_rgb_frame(w, h, &rgb, 75, false).unwrap();
+        assert!(f2.is_none());
+
+        // 3. Modify 2 adjacent horizontal tiles (0,0) and (128,0) -> row-merged into 1 tile 256x128
+        rgb[(10 * w as usize + 10) * 3] = 250;
+        rgb[(10 * w as usize + 140) * 3 + 1] = 250;
+        match pipe.encode_rgb_frame(w, h, &rgb, 75, false).unwrap() {
+            Some(CapturedFrame::Tiles { frame_width: 512, frame_height: 256, tiles }) => {
+                assert_eq!(tiles.len(), 1);
+                assert_eq!((tiles[0].x, tiles[0].y, tiles[0].w, tiles[0].h), (0, 0, 256, 128));
+                assert!(!tiles[0].jpeg_bytes.is_empty());
+            }
+            other => panic!("expected merged Tiles, got {:?}", other.is_some()),
+        }
+    }
+}

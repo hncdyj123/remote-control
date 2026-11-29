@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="RemoteControl"
+           Language="1033"
+           Version="$(var.ProductVersion)"
+           Manufacturer="RemoteControl"
+           UpgradeCode="B8E6D7B2-6E9D-4F62-9A61-7D9C2E3F4A18">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="RemoteControl 2-in-1 Desktop Client Installer" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RemoteControl is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.InstallerDir)\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.InstallerDir)\License.rtf" />
+
+    <UI>
+      <UIRef Id="WixUI_InstallDir" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch RemoteControl" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#RcClientExe]" />
+    <CustomAction Id="LaunchApplication"
+                  BinaryKey="WixCA"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes" />
+
+    <Feature Id="ProductFeature" Title="RemoteControl" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="RemoteControl" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="RemoteControl" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="C3E2A149-8B5D-4F90-A7D2-9F1B3E6C4D21" Win64="yes">
+        <File Id="RcClientExe" Source="$(var.ClientExePath)" KeyPath="yes" />
+        <ServiceInstall Id="RemoteControlSvcInstall"
+                        Name="RemoteControlService"
+                        DisplayName="RemoteControl Privileged Desktop Service"
+                        Description="Enables remote desktop capture and input on Windows Lock Screen, UAC prompts, and elevated windows."
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        Arguments="--service"
+                        ErrorControl="normal" />
+        <ServiceControl Id="RemoteControlSvcControl"
+                        Name="RemoteControlService"
+                        Start="install"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+      <Component Id="AppIconFile" Guid="D9174F0A-5E3C-4A81-B62E-4C8A1D9F7E32" Win64="yes">
+        <File Id="AppIconIco" Source="$(var.InstallerDir)\app.ico" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="E45B9C21-2A7F-4D63-8C19-6A4E2F8B5C43" Win64="yes">
+        <Shortcut Id="ApplicationStartMenuShortcut"
+                  Name="RemoteControl"
+                  Description="RemoteControl 2-in-1 Desktop Client"
+                  Target="[#RcClientExe]"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\RemoteControl"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="F78D3E12-9C4A-4B52-9E28-3B7D5A1C6E54" Win64="yes">
+        <Shortcut Id="ApplicationDesktopShortcut"
+                  Name="RemoteControl"
+                  Description="RemoteControl 2-in-1 Desktop Client"
+                  Target="[#RcClientExe]"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\RemoteControl"
+                       Name="DesktopShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Product>
+</Wix>

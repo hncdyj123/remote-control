@@ -1,0 +1,16 @@
+# Build outputs
+target/
+**/target/
+dist/**/*.tar.gz
+dist/**/rc-server-rust
+dist/**/*.jar
+dist/**/*.exe
+dist/**/*.msi
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+Thumbs.db
+.DS_Store
+*.log

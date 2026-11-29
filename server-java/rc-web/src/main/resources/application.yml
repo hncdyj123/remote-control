@@ -1,0 +1,21 @@
+server:
+  port: ${RC_HTTP_PORT:21115}
+
+spring:
+  application:
+    name: rc-server-java
+
+rc:
+  server:
+    enabled: true
+    bind-host: ${RC_BIND_HOST:}
+    signal-port: ${RC_SIGNAL_PORT:21116}
+    relay-port: ${RC_RELAY_PORT:21117}
+    relay-secret: ${RC_RELAY_SECRET:rc-default-hmac-secret-2026}
+    worker-threads: ${RC_WORKER_THREADS:4}
+
+springdoc:
+  api-docs:
+    enabled: true
+  swagger-ui:
+    path: /swagger-ui.html

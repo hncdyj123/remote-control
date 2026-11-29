@@ -1,0 +1,18 @@
+[Unit]
+Description=RemoteControl Signaling and Relay Server (Java 21 Edition)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rc-server-java
+Environment="RC_SIGNAL_PORT=21116"
+Environment="RC_RELAY_PORT=21117"
+Environment="RC_HTTP_PORT=21115"
+Environment="RC_RELAY_SECRET=change-me-in-production"
+ExecStart=/usr/bin/java -Xms256m -Xmx512m -jar /opt/rc-server-java/rc-web-1.0.0.jar
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

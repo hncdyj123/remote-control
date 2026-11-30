@@ -26,6 +26,8 @@ pub enum SignalMessage {
         #[serde(rename = "localAddrs")]
         local_addrs: Vec<String>,
         version: String,
+        #[serde(rename = "authToken", default)]
+        auth_token: String,
     },
     #[serde(rename = "REGISTER_ACK")]
     RegisterAck {
@@ -152,6 +154,10 @@ pub enum UdpProbePacket {
     Probe {
         #[serde(rename = "deviceId")]
         device_id: String,
+        #[serde(default)]
+        ts: u64,
+        #[serde(default)]
+        sig: String,
     },
     #[serde(rename = "UDP_PROBE_ACK")]
     ProbeAck {

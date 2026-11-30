@@ -185,6 +185,8 @@ fn main() -> eframe::Result<()> {
         online_peers: HashMap::new(),
         toast_message: None,
         connecting_hint: None,
+        auth_loading: false,
+        auth_error: None,
         viewer: None,
         incoming: None,
         repaint_ctx: None,

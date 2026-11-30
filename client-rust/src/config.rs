@@ -140,8 +140,16 @@ pub struct AppConfig {
     pub local_input_priority: bool,
     pub local_priority_hold_ms: u64,
     pub server_host: String,
+    #[serde(default = "default_http_port")]
+    pub http_port: u16,
     pub signal_port: u16,
     pub relay_port: u16,
+    #[serde(default)]
+    pub auth_username: String,
+    #[serde(default)]
+    pub auth_token: String,
+    #[serde(default)]
+    pub auth_token_expires_at: u64,
     pub p2p_timeout_ms: u64,
     pub force_relay: bool,
     pub quality_preset: ImageQualityPreset,
@@ -151,6 +159,10 @@ pub struct AppConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_http_port() -> u16 {
+    21115
 }
 
 impl AppConfig {
@@ -337,8 +349,12 @@ impl Default for AppConfig {
             local_input_priority: true,
             local_priority_hold_ms: 1500,
             server_host: "127.0.0.1".to_string(),
+            http_port: 21115,
             signal_port: 21116,
             relay_port: 21117,
+            auth_username: String::new(),
+            auth_token: String::new(),
+            auth_token_expires_at: 0,
             p2p_timeout_ms: 2800,
             force_relay: false,
             quality_preset: ImageQualityPreset::Balanced,

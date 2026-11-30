@@ -1,14 +1,19 @@
+mod admin_ui;
+mod auth_store;
+mod http_api;
 mod protocol;
 mod token;
 
+use auth_store::{AuthStore, IpGuard};
 use clap::Parser;
 use protocol::{
     merge_candidates, normalize_device_id, RelayBindRequest, RelayReadyResponse, SignalMessage,
     UdpProbePacket, MAX_RELAY_HANDSHAKE_LEN, MAX_SIGNAL_FRAME_LEN,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,34 +24,50 @@ use tracing::{error, info, warn};
 
 #[derive(Parser, Debug, Clone)]
 #[command(name = "rc-server-rust", about = "RemoteControl Signaling & Relay Server (Rust)")]
-struct ServerArgs {
+pub struct ServerArgs {
     #[arg(long, env = "RC_BIND_HOST", default_value = "0.0.0.0")]
-    bind_host: String,
+    pub bind_host: String,
 
     #[arg(long, env = "RC_SIGNAL_PORT", default_value_t = 21116)]
-    signal_port: u16,
+    pub signal_port: u16,
 
     #[arg(long, env = "RC_RELAY_PORT", default_value_t = 21117)]
-    relay_port: u16,
+    pub relay_port: u16,
 
     #[arg(long, env = "RC_HTTP_PORT", default_value_t = 21115)]
-    http_port: u16,
+    pub http_port: u16,
 
-    #[arg(long, env = "RC_RELAY_SECRET", default_value = "rc-default-hmac-secret-2026")]
-    relay_secret: String,
+    /// Data directory for persistent users, devices, and secrets (store.json)
+    #[arg(long, env = "RC_DATA_DIR", default_value = "./data")]
+    pub data_dir: PathBuf,
+
+    /// Optional HMAC secret for user login access tokens (auto-generated and persisted if unset)
+    #[arg(long, env = "RC_AUTH_SECRET")]
+    pub auth_secret: Option<String>,
+
+    /// Optional HMAC secret for single-use relay tokens (auto-generated and persisted if unset)
+    #[arg(long, env = "RC_RELAY_SECRET")]
+    pub relay_secret: Option<String>,
+
+    /// Initial password for the default `admin` account (auto-generated and printed on first run if unset)
+    #[arg(long, env = "RC_ADMIN_PASSWORD")]
+    pub admin_password: Option<String>,
 }
 
 #[derive(Clone)]
-struct DeviceEntry {
-    device_id: String,
-    device_name: String,
-    os_name: String,
-    public_tcp_addr: String,
-    public_udp_addr: Option<String>,
-    local_addrs: Vec<String>,
-    tx: mpsc::UnboundedSender<SignalMessage>,
-    conn_seq: u64,
-    last_seen: Instant,
+pub struct DeviceEntry {
+    pub device_id: String,
+    pub owner_username: String,
+    pub auth_token: String,
+    pub device_name: String,
+    pub os_name: String,
+    pub public_tcp_addr: String,
+    pub public_udp_addr: Option<String>,
+    pub local_addrs: Vec<String>,
+    pub tx: mpsc::UnboundedSender<SignalMessage>,
+    pub kick_tx: mpsc::UnboundedSender<()>,
+    pub conn_seq: u64,
+    pub last_seen: Instant,
 }
 
 #[derive(Clone)]
@@ -64,42 +85,58 @@ struct PendingRelayHalf {
     created_at: Instant,
 }
 
-struct AppState {
-    args: ServerArgs,
-    started_at: Instant,
-    conn_counter: AtomicU64,
-    active_relays: AtomicU64,
-    devices: RwLock<HashMap<String, DeviceEntry>>,
+pub struct AppState {
+    pub args: ServerArgs,
+    pub started_at: Instant,
+    pub conn_counter: AtomicU64,
+    pub active_relays: AtomicU64,
+    pub auth_store: RwLock<AuthStore>,
+    pub ip_guard: RwLock<IpGuard>,
+    pub devices: RwLock<HashMap<String, DeviceEntry>>,
     sessions: RwLock<HashMap<String, SessionRecord>>,
     pending_relays: RwLock<HashMap<String, PendingRelayHalf>>,
+    consumed_relay_tokens: RwLock<HashMap<String, Instant>>,
 }
 
-#[derive(Serialize)]
-struct AjaxResult<T: Serialize> {
-    code: i32,
-    msg: &'static str,
-    data: T,
+impl AppState {
+    pub async fn kick_device(&self, device_id: &str) -> bool {
+        let removed = self.devices.write().await.remove(device_id);
+        if let Some(dev) = removed {
+            let _ = dev.tx.send(SignalMessage::Error {
+                message: "AUTH_FAILED: 设备已被管理员强制下线".to_string(),
+            });
+            let _ = dev.kick_tx.send(());
+            info!("Admin kicked device {}", device_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn kick_devices_by_owner(&self, username: &str) {
+        let targets: Vec<String> = {
+            let devs = self.devices.read().await;
+            devs.values()
+                .filter(|d| d.owner_username == username)
+                .map(|d| d.device_id.clone())
+                .collect()
+        };
+        for dev_id in targets {
+            let _ = self.kick_device(&dev_id).await;
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ServerStatusVO {
-    server_impl: &'static str,
-    signal_port: u16,
-    relay_port: u16,
-    online_device_count: usize,
-    active_relay_count: u64,
-    uptime_seconds: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OnlineDeviceVO {
-    device_id: String,
-    device_name: String,
-    os_name: String,
-    public_tcp_addr: String,
-    public_udp_addr: Option<String>,
+pub struct ServerStatusVO {
+    pub server_impl: &'static str,
+    pub signal_port: u16,
+    pub relay_port: u16,
+    pub online_device_count: usize,
+    pub active_relay_count: u64,
+    pub uptime_seconds: u64,
+    pub banned_ip_count: usize,
 }
 
 #[tokio::main]
@@ -112,14 +149,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let args = ServerArgs::parse();
+    let (auth_store, generated_admin_pwd) = AuthStore::load_or_init(
+        &args.data_dir,
+        args.auth_secret.as_deref(),
+        args.relay_secret.as_deref(),
+        args.admin_password.as_deref(),
+    )
+    .map_err(|e| format!("初始化认证存储失败: {e}"))?;
+
+    if let Some(pwd) = generated_admin_pwd {
+        warn!("======================================================================");
+        warn!("Initial admin account created! Save this password immediately:");
+        warn!("  Admin URL : http://<server-ip>:{}/admin", args.http_port);
+        warn!("  Username  : admin");
+        warn!("  Password  : {}", pwd);
+        warn!("======================================================================");
+    }
+
     let state = Arc::new(AppState {
         args: args.clone(),
         started_at: Instant::now(),
         conn_counter: AtomicU64::new(1),
         active_relays: AtomicU64::new(0),
+        auth_store: RwLock::new(auth_store),
+        ip_guard: RwLock::new(IpGuard::default()),
         devices: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashMap::new()),
         pending_relays: RwLock::new(HashMap::new()),
+        consumed_relay_tokens: RwLock::new(HashMap::new()),
     });
 
     let signal_addr = format!("{}:{}", args.bind_host, args.signal_port);
@@ -132,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_listener = TcpListener::bind(&http_addr).await?;
 
     info!(
-        "RemoteControl Rust Server started | Signal TCP/UDP={} | Relay TCP={} | HTTP={}",
+        "RemoteControl Rust Server (Auth-Enabled) started | Signal TCP/UDP={} | Relay TCP={} | HTTP/Admin={}",
         signal_addr, relay_addr, http_addr
     );
 
@@ -156,6 +213,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             match relay_listener.accept().await {
                 Ok((stream, peer_addr)) => {
+                    if relay_state.ip_guard.read().await.is_banned(peer_addr.ip()) {
+                        drop(stream);
+                        continue;
+                    }
                     let st = relay_state.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_relay_conn(stream, peer_addr, st).await {
@@ -171,10 +232,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_state = state.clone();
     tokio::spawn(async move {
         loop {
-            if let Ok((stream, _)) = http_listener.accept().await {
+            if let Ok((stream, peer_addr)) = http_listener.accept().await {
+                if http_state.ip_guard.read().await.is_banned(peer_addr.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 let st = http_state.clone();
                 tokio::spawn(async move {
-                    let _ = handle_http_conn(stream, st).await;
+                    let _ = http_api::handle_http_conn(stream, peer_addr, st).await;
                 });
             }
         }
@@ -183,6 +248,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         match signal_listener.accept().await {
             Ok((stream, peer_addr)) => {
+                if state.ip_guard.read().await.is_banned(peer_addr.ip()) {
+                    drop(stream);
+                    continue;
+                }
                 let st = state.clone();
                 tokio::spawn(async move {
                     handle_signal_conn(stream, peer_addr, st).await;
@@ -210,6 +279,12 @@ async fn cleanup_expired(state: &AppState) {
         .write()
         .await
         .retain(|_, p| now.duration_since(p.created_at) < Duration::from_secs(20));
+    state
+        .consumed_relay_tokens
+        .write()
+        .await
+        .retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(300));
+    state.ip_guard.write().await.cleanup();
 }
 
 async fn run_udp_probe_loop(sock: Arc<UdpSocket>, state: Arc<AppState>) {
@@ -218,17 +293,35 @@ async fn run_udp_probe_loop(sock: Arc<UdpSocket>, state: Arc<AppState>) {
         let Ok((n, src_addr)) = sock.recv_from(&mut buf).await else {
             continue;
         };
+        if state.ip_guard.read().await.is_banned(src_addr.ip()) {
+            continue;
+        }
         let Ok(pkt) = serde_json::from_slice::<UdpProbePacket>(&buf[..n]) else {
             continue;
         };
-        if let UdpProbePacket::Probe { device_id } = pkt {
+        if let UdpProbePacket::Probe { device_id, ts, sig } = pkt {
             let norm_id = normalize_device_id(&device_id);
+            if norm_id.is_empty() {
+                continue;
+            }
             let pub_str = src_addr.to_string();
-            if !norm_id.is_empty() {
-                if let Some(entry) = state.devices.write().await.get_mut(&norm_id) {
-                    entry.public_udp_addr = Some(pub_str.clone());
-                    entry.last_seen = Instant::now();
+            let verified = {
+                let mut devs = state.devices.write().await;
+                if let Some(entry) = devs.get_mut(&norm_id) {
+                    if token::verify_udp_probe(&entry.auth_token, &norm_id, ts, &sig) {
+                        entry.public_udp_addr = Some(pub_str.clone());
+                        entry.last_seen = Instant::now();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
+            };
+            // Silently drop unauthenticated UDP probes (prevents spoofing & amplification attacks)
+            if !verified {
+                continue;
             }
             let ack = UdpProbePacket::ProbeAck {
                 device_id: norm_id,
@@ -276,8 +369,8 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<SignalMessage>();
+    let (kick_tx, mut kick_rx) = mpsc::unbounded_channel::<()>();
     let conn_seq = state.conn_counter.fetch_add(1, Ordering::Relaxed);
-    let mut registered_id: Option<String> = None;
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -287,79 +380,160 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
         }
     });
 
-    loop {
-        let msg = match tokio::time::timeout(
-            Duration::from_secs(90),
-            read_json_frame::<_, SignalMessage>(&mut reader, MAX_SIGNAL_FRAME_LEN),
-        )
+    // Strict 5-second first-frame timeout to drop port scanners & Slowloris connections immediately
+    let first_msg = match tokio::time::timeout(
+        Duration::from_secs(5),
+        read_json_frame::<_, SignalMessage>(&mut reader, MAX_SIGNAL_FRAME_LEN),
+    )
+    .await
+    {
+        Ok(Ok(m)) => m,
+        _ => {
+            state.ip_guard.write().await.record_failure(peer_addr.ip());
+            writer_task.abort();
+            return;
+        }
+    };
+
+    // First frame MUST be an authenticated REGISTER
+    let SignalMessage::Register {
+        device_id,
+        device_name,
+        os_name,
+        local_addrs,
+        auth_token,
+        ..
+    } = first_msg
+    else {
+        state.ip_guard.write().await.record_failure(peer_addr.ip());
+        writer_task.abort();
+        return;
+    };
+
+    let norm_id = normalize_device_id(&device_id);
+    if norm_id.len() != 9 {
+        let _ = tx.send(SignalMessage::Error {
+            message: "AUTH_FAILED: 识别码格式无效".to_string(),
+        });
+        state.ip_guard.write().await.record_failure(peer_addr.ip());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        writer_task.abort();
+        return;
+    }
+
+    let auth_res: Result<String, String> = {
+        let mut store = state.auth_store.write().await;
+        match token::verify_access_token(&store.data.auth_secret, &auth_token) {
+            None => Err("登录令牌无效或已过期，请重新登录".to_string()),
+            Some(claims) => match store.data.users.get(&claims.username) {
+                None => Err("账号不存在，请重新登录".to_string()),
+                Some(u) if !u.enabled || u.token_version != claims.token_version => {
+                    Err("账号已禁用或密码已变更，请重新登录".to_string())
+                }
+                Some(_) => {
+                    let clean_name = if device_name.trim().is_empty() {
+                        format!("设备-{}", &norm_id[norm_id.len().saturating_sub(4)..])
+                    } else {
+                        device_name.trim().to_string()
+                    };
+                    store
+                        .authorize_and_touch_device(
+                            &norm_id,
+                            &claims.username,
+                            &claims.role,
+                            &clean_name,
+                            &os_name,
+                            &peer_addr.ip().to_string(),
+                        )
+                        .map(|()| claims.username)
+                }
+            },
+        }
+    };
+
+    let owner_username = match auth_res {
+        Ok(u) => u,
+        Err(reason) => {
+            let _ = tx.send(SignalMessage::Error {
+                message: format!("AUTH_FAILED: {reason}"),
+            });
+            state.ip_guard.write().await.record_failure(peer_addr.ip());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            writer_task.abort();
+            return;
+        }
+    };
+
+    let prev_udp = state
+        .devices
+        .read()
         .await
-        {
-            Ok(Ok(m)) => m,
-            _ => break,
+        .get(&norm_id)
+        .and_then(|d| d.public_udp_addr.clone());
+    let clean_name = if device_name.trim().is_empty() {
+        format!("设备-{}", &norm_id[norm_id.len().saturating_sub(4)..])
+    } else {
+        device_name
+    };
+
+    let entry = DeviceEntry {
+        device_id: norm_id.clone(),
+        owner_username: owner_username.clone(),
+        auth_token: auth_token.clone(),
+        device_name: clean_name,
+        os_name,
+        public_tcp_addr: peer_addr.to_string(),
+        public_udp_addr: prev_udp.clone(),
+        local_addrs,
+        tx: tx.clone(),
+        kick_tx: kick_tx.clone(),
+        conn_seq,
+        last_seen: Instant::now(),
+    };
+    state.devices.write().await.insert(norm_id.clone(), entry);
+    let registered_id: Option<String> = Some(norm_id.clone());
+    info!(
+        "Device registered: {} (user={}) from {}",
+        norm_id, owner_username, peer_addr
+    );
+
+    let _ = tx.send(SignalMessage::RegisterAck {
+        device_id: norm_id,
+        public_tcp_addr: peer_addr.to_string(),
+        public_udp_addr: prev_udp,
+        udp_probe_port: state.args.signal_port,
+        relay_port: state.args.relay_port,
+        server_impl: "rust".to_string(),
+    });
+
+    // Main authenticated signaling loop
+    loop {
+        let msg = tokio::select! {
+            _ = kick_rx.recv() => break,
+            res = tokio::time::timeout(
+                Duration::from_secs(90),
+                read_json_frame::<_, SignalMessage>(&mut reader, MAX_SIGNAL_FRAME_LEN),
+            ) => match res {
+                Ok(Ok(m)) => m,
+                _ => break,
+            }
         };
 
         match msg {
-            SignalMessage::Register {
-                device_id,
-                device_name,
-                os_name,
-                local_addrs,
-                ..
-            } => {
-                let norm_id = normalize_device_id(&device_id);
-                if norm_id.is_empty() {
-                    let _ = tx.send(SignalMessage::Error {
-                        message: "识别码格式无效".to_string(),
-                    });
-                    continue;
-                }
-                let prev_udp = state
-                    .devices
-                    .read()
-                    .await
-                    .get(&norm_id)
-                    .and_then(|d| d.public_udp_addr.clone());
-
-                let entry = DeviceEntry {
-                    device_id: norm_id.clone(),
-                    device_name: if device_name.trim().is_empty() {
-                        format!("设备-{}", &norm_id[norm_id.len().saturating_sub(4)..])
-                    } else {
-                        device_name
-                    },
-                    os_name,
-                    public_tcp_addr: peer_addr.to_string(),
-                    public_udp_addr: prev_udp.clone(),
-                    local_addrs,
-                    tx: tx.clone(),
-                    conn_seq,
-                    last_seen: Instant::now(),
-                };
-                state.devices.write().await.insert(norm_id.clone(), entry);
-                registered_id = Some(norm_id.clone());
-                info!("Device registered: {} from {}", norm_id, peer_addr);
-
-                let _ = tx.send(SignalMessage::RegisterAck {
-                    device_id: norm_id,
-                    public_tcp_addr: peer_addr.to_string(),
-                    public_udp_addr: prev_udp,
-                    udp_probe_port: state.args.signal_port,
-                    relay_port: state.args.relay_port,
-                    server_impl: "rust".to_string(),
-                });
-            }
             SignalMessage::Heartbeat {
                 device_id,
                 local_addrs,
             } => {
-                let norm_id = normalize_device_id(&device_id);
+                let norm = normalize_device_id(&device_id);
                 let mut pub_udp = None;
-                if let Some(entry) = state.devices.write().await.get_mut(&norm_id) {
-                    entry.last_seen = Instant::now();
-                    if !local_addrs.is_empty() {
-                        entry.local_addrs = local_addrs;
+                if Some(norm.as_str()) == registered_id.as_deref() {
+                    if let Some(entry) = state.devices.write().await.get_mut(&norm) {
+                        entry.last_seen = Instant::now();
+                        if !local_addrs.is_empty() {
+                            entry.local_addrs = local_addrs;
+                        }
+                        pub_udp = entry.public_udp_addr.clone();
                     }
-                    pub_udp = entry.public_udp_addr.clone();
                 }
                 let _ = tx.send(SignalMessage::HeartbeatAck {
                     public_udp_addr: pub_udp,
@@ -367,9 +541,10 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                 });
             }
             SignalMessage::QueryOnline { device_ids } => {
+                // Limit per-request query count to prevent ID enumeration
                 let devs = state.devices.read().await;
                 let mut online = HashMap::new();
-                for id in device_ids {
+                for id in device_ids.into_iter().take(50) {
                     let norm = normalize_device_id(&id);
                     if let Some(d) = devs.get(&norm) {
                         online.insert(norm, d.device_name.clone());
@@ -381,7 +556,7 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
             }
             SignalMessage::ConnectReq {
                 session_id,
-                from_device_id,
+                from_device_id: _,
                 from_device_name,
                 target_device_id,
                 auth_proof,
@@ -389,7 +564,9 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                 controller_candidates,
                 force_relay,
             } => {
-                let from_norm = normalize_device_id(&from_device_id);
+                let Some(from_norm) = registered_id.clone() else {
+                    break;
+                };
                 let target_norm = normalize_device_id(&target_device_id);
                 let devs = state.devices.read().await;
                 let Some(target) = devs.get(&target_norm).cloned() else {
@@ -467,14 +644,27 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                         .and_then(|d| d.public_udp_addr.clone());
                     let enriched_controlled_cands =
                         merge_candidates(controlled_candidates, controlled_udp.as_deref());
-                    let relay_token =
-                        token::issue_relay_token(&state.args.relay_secret, &session_id);
+                    let relay_secret = state.auth_store.read().await.data.relay_secret.clone();
+
+                    // Issue independent, role+deviceId-bound single-use relay tokens for each side
+                    let ctrl_relay_token = token::issue_relay_token(
+                        &relay_secret,
+                        &session_id,
+                        &sess.controller_id,
+                        "CONTROLLER",
+                    );
+                    let host_relay_token = token::issue_relay_token(
+                        &relay_secret,
+                        &session_id,
+                        &sess.controlled_id,
+                        "CONTROLLED",
+                    );
 
                     if let Some(controlled) = controlled_entry {
                         let _ = controlled.tx.send(SignalMessage::RelayInfo {
                             session_id: session_id.clone(),
                             relay_port: state.args.relay_port,
-                            relay_token: relay_token.clone(),
+                            relay_token: host_relay_token,
                             controller_candidates: sess.controller_candidates.clone(),
                             force_relay: sess.force_relay,
                         });
@@ -492,7 +682,7 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                             screen_width,
                             screen_height,
                             relay_port: Some(state.args.relay_port),
-                            relay_token: Some(relay_token),
+                            relay_token: Some(ctrl_relay_token),
                         });
                     }
                 } else {
@@ -563,26 +753,51 @@ async fn handle_relay_conn(
     state: Arc<AppState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = stream.set_nodelay(true);
-    let bind_req: RelayBindRequest = tokio::time::timeout(
-        Duration::from_secs(10),
+    let bind_req: RelayBindRequest = match tokio::time::timeout(
+        Duration::from_secs(5),
         read_json_frame(&mut stream, MAX_RELAY_HANDSHAKE_LEN),
     )
-    .await??;
+    .await
+    {
+        Ok(Ok(r)) => r,
+        _ => {
+            state.ip_guard.write().await.record_failure(peer_addr.ip());
+            return Err("relay handshake timeout or invalid frame".into());
+        }
+    };
 
     if bind_req.msg_type != "RELAY_BIND" {
+        state.ip_guard.write().await.record_failure(peer_addr.ip());
         return Err("invalid relay handshake type".into());
-    }
-    if !token::verify_relay_token(
-        &state.args.relay_secret,
-        &bind_req.session_id,
-        &bind_req.relay_token,
-    ) {
-        return Err("invalid or expired relayToken".into());
     }
 
     let role = bind_req.role.to_uppercase();
     if role != "CONTROLLER" && role != "CONTROLLED" {
+        state.ip_guard.write().await.record_failure(peer_addr.ip());
         return Err("invalid relay role".into());
+    }
+
+    let norm_dev = normalize_device_id(&bind_req.device_id);
+    let relay_secret = state.auth_store.read().await.data.relay_secret.clone();
+    if !token::verify_relay_token(
+        &relay_secret,
+        &bind_req.session_id,
+        &norm_dev,
+        &role,
+        &bind_req.relay_token,
+    ) {
+        state.ip_guard.write().await.record_failure(peer_addr.ip());
+        return Err("invalid or expired relayToken".into());
+    }
+
+    // Single-use relay token enforcement
+    {
+        let mut consumed = state.consumed_relay_tokens.write().await;
+        if consumed.contains_key(&bind_req.relay_token) {
+            state.ip_guard.write().await.record_failure(peer_addr.ip());
+            return Err("relayToken already consumed".into());
+        }
+        consumed.insert(bind_req.relay_token.clone(), Instant::now());
     }
 
     let matched_peer = {
@@ -591,7 +806,6 @@ async fn handle_relay_conn(
             if existing.role != role {
                 Some(existing.peer_tx)
             } else {
-                // Replace stale duplicate role connection
                 let (tx, rx) = oneshot::channel();
                 pending.insert(
                     bind_req.session_id.clone(),
@@ -677,71 +891,5 @@ async fn bridge_relay_streams(
     }
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result<()> {
-    let mut buf = [0u8; 2048];
-    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await??;
-    if n == 0 {
-        return Ok(());
-    }
-    let req_line = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req_line.lines().next().unwrap_or("");
-
-    let (status_line, body) = if first_line.starts_with("GET /api/server/devices") {
-        let devs = state.devices.read().await;
-        let list: Vec<OnlineDeviceVO> = devs
-            .values()
-            .map(|d| OnlineDeviceVO {
-                device_id: d.device_id.clone(),
-                device_name: d.device_name.clone(),
-                os_name: d.os_name.clone(),
-                public_tcp_addr: d.public_tcp_addr.clone(),
-                public_udp_addr: d.public_udp_addr.clone(),
-            })
-            .collect();
-        (
-            "HTTP/1.1 200 OK",
-            serde_json::to_string(&AjaxResult {
-                code: 200,
-                msg: "操作成功",
-                data: list,
-            })
-            .unwrap_or_default(),
-        )
-    } else if first_line.starts_with("GET /api/server/status") || first_line.starts_with("GET / ") {
-        let online_count = state.devices.read().await.len();
-        let status = ServerStatusVO {
-            server_impl: "rust",
-            signal_port: state.args.signal_port,
-            relay_port: state.args.relay_port,
-            online_device_count: online_count,
-            active_relay_count: state.active_relays.load(Ordering::Relaxed),
-            uptime_seconds: state.started_at.elapsed().as_secs(),
-        };
-        (
-            "HTTP/1.1 200 OK",
-            serde_json::to_string(&AjaxResult {
-                code: 200,
-                msg: "操作成功",
-                data: status,
-            })
-            .unwrap_or_default(),
-        )
-    } else {
-        (
-            "HTTP/1.1 404 Not Found",
-            serde_json::to_string(&AjaxResult {
-                code: 404,
-                msg: "资源不存在",
-                data: "",
-            })
-            .unwrap_or_default(),
-        )
-    };
-
-    let resp = format!(
-        "{status_line}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
-}
+#[allow(dead_code)]
+fn _keep_hashset_import(_: HashSet<String>) {}

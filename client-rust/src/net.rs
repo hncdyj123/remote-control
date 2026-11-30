@@ -110,6 +110,8 @@ pub struct SharedAppState {
     pub online_peers: HashMap<String, String>,
     pub toast_message: Option<(String, Instant)>,
     pub connecting_hint: Option<String>,
+    pub auth_loading: bool,
+    pub auth_error: Option<String>,
     pub viewer: Option<ViewerSessionView>,
     pub incoming: Option<IncomingSessionView>,
     pub repaint_ctx: Option<egui::Context>,
@@ -132,6 +134,14 @@ impl SharedAppState {
 
 #[derive(Debug)]
 pub enum UiCommand {
+    AccountLogin {
+        server_host: String,
+        http_port: u16,
+        signal_port: u16,
+        username: String,
+        password: String,
+    },
+    AccountLogout,
     ReconnectSignal,
     RefreshOnlinePeers,
     StartRemoteControl {
@@ -418,13 +428,165 @@ impl UdpMultiplexer {
         discover_local_candidates(self.local_port, self.local_port_v6)
     }
 
-    async fn send_probe(&self, server_host: &str, probe_port: u16, device_id: &str) {
+    async fn send_probe(
+        &self,
+        server_host: &str,
+        probe_port: u16,
+        device_id: &str,
+        auth_token: &str,
+    ) {
+        let ts = now_ms();
+        let sig = sign_udp_probe_token(auth_token, device_id, ts);
         let probe = UdpProbePacket::Probe {
             device_id: device_id.to_string(),
+            ts,
+            sig,
         };
         if let Ok(bytes) = serde_json::to_vec(&probe) {
             let target = format!("{server_host}:{probe_port}");
             let _ = self.sock.send_to(&bytes, &target).await;
+        }
+    }
+}
+
+fn sign_udp_probe_token(auth_token: &str, device_id: &str, ts_ms: u64) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    if auth_token.is_empty() {
+        return String::new();
+    }
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(auth_token.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(format!("udp:{device_id}:{ts_ms}").as_bytes());
+    let full = hex::encode(mac.finalize().into_bytes());
+    full[..32].to_string()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpAjaxEnvelope<T> {
+    code: i32,
+    #[serde(default)]
+    msg: String,
+    data: Option<T>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HttpLoginData {
+    username: String,
+    access_token: String,
+    expires_at: u64,
+    #[serde(default)]
+    signal_port: u16,
+    #[serde(default)]
+    relay_port: u16,
+}
+
+async fn http_post_json<T: serde::de::DeserializeOwned>(
+    host: &str,
+    http_port: u16,
+    path: &str,
+    bearer_token: Option<&str>,
+    body_json: &str,
+) -> Result<T, String> {
+    let addr = format!("{host}:{http_port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接认证服务器 {addr} 超时"))?
+        .map_err(|e| format!("无法连接认证服务器 {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let auth_hdr = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+        body_json.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("发送认证请求失败: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("发送认证请求失败: {e}"))?;
+
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "认证服务器响应超时".to_string())?
+        .map_err(|e| format!("读取认证响应失败: {e}"))?;
+
+    let body_start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .ok_or_else(|| "认证服务器返回无效 HTTP 响应".to_string())?;
+    let env: HttpAjaxEnvelope<T> = serde_json::from_slice(&raw[body_start..])
+        .map_err(|e| format!("解析认证响应失败: {e}"))?;
+    if env.code != 200 {
+        return Err(if env.msg.is_empty() {
+            format!("认证失败 (code={})", env.code)
+        } else {
+            env.msg
+        });
+    }
+    env.data.ok_or_else(|| "认证响应缺少 data 字段".to_string())
+}
+
+async fn perform_account_login(
+    server_host: String,
+    http_port: u16,
+    signal_port: u16,
+    username: String,
+    password: String,
+    shared: &Arc<Mutex<SharedAppState>>,
+    storage: &Arc<StorageManager>,
+) -> bool {
+    {
+        let mut st = shared.lock().unwrap();
+        st.auth_loading = true;
+        st.auth_error = None;
+        st.request_repaint();
+    }
+    let body = serde_json::json!({
+        "username": username.trim(),
+        "password": password,
+    })
+    .to_string();
+
+    match http_post_json::<HttpLoginData>(&server_host, http_port, "/api/auth/login", None, &body)
+        .await
+    {
+        Ok(data) => {
+            let mut st = shared.lock().unwrap();
+            st.config.server_host = server_host;
+            st.config.http_port = http_port;
+            st.config.signal_port = if data.signal_port > 0 {
+                data.signal_port
+            } else {
+                signal_port
+            };
+            if data.relay_port > 0 {
+                st.config.relay_port = data.relay_port;
+            }
+            st.config.auth_username = data.username.clone();
+            st.config.auth_token = data.access_token;
+            st.config.auth_token_expires_at = data.expires_at;
+            st.auth_loading = false;
+            st.auth_error = None;
+            let _ = storage.save_config(&st.config);
+            st.push_toast(format!("登录成功，欢迎 {}", data.username));
+            true
+        }
+        Err(err) => {
+            let mut st = shared.lock().unwrap();
+            st.auth_loading = false;
+            st.auth_error = Some(err);
+            st.request_repaint();
+            false
         }
     }
 }
@@ -448,15 +610,71 @@ async fn run_engine_loop(
     let mut incoming_handle: Option<ActiveSessionHandle> = None;
 
     loop {
-        let (server_host, signal_port, device_id, device_name) = {
+        let (server_host, http_port, signal_port, device_id, device_name, mut auth_token, expires_at) = {
             let st = shared.lock().unwrap();
             (
                 st.config.server_host.trim().to_string(),
+                st.config.http_port,
                 st.config.signal_port,
                 st.config.device_id.clone(),
                 st.config.device_name.clone(),
+                st.config.auth_token.clone(),
+                st.config.auth_token_expires_at,
             )
         };
+
+        // Wait until user logs in via HTTP /api/auth/login before dialing 21116
+        if auth_token.trim().is_empty() {
+            {
+                let mut st = shared.lock().unwrap();
+                st.signal_connected = false;
+                st.request_repaint();
+            }
+            match cmd_rx.recv().await {
+                Some(UiCommand::AccountLogin {
+                    server_host,
+                    http_port,
+                    signal_port,
+                    username,
+                    password,
+                }) => {
+                    let _ = perform_account_login(
+                        server_host,
+                        http_port,
+                        signal_port,
+                        username,
+                        password,
+                        &shared,
+                        &storage,
+                    )
+                    .await;
+                }
+                Some(_) => {}
+                None => return,
+            }
+            continue;
+        }
+
+        // Silent auto-refresh if token has < 7 days remaining
+        let seven_days_ms: u64 = 7 * 24 * 3600 * 1000;
+        if expires_at > 0 && now_ms().saturating_add(seven_days_ms) >= expires_at {
+            if let Ok(refreshed) = http_post_json::<HttpLoginData>(
+                &server_host,
+                http_port,
+                "/api/auth/refresh",
+                Some(&auth_token),
+                "{}",
+            )
+            .await
+            {
+                auth_token = refreshed.access_token.clone();
+                let mut st = shared.lock().unwrap();
+                st.config.auth_token = refreshed.access_token;
+                st.config.auth_token_expires_at = refreshed.expires_at;
+                let _ = storage.save_config(&st.config);
+            }
+        }
+
         let signal_target = format!("{server_host}:{signal_port}");
 
         let connect_res =
@@ -469,19 +687,45 @@ async fn run_engine_loop(
                     st.signal_connected = false;
                     st.request_repaint();
                 }
-                // Still drain commands while offline so UI remains responsive
                 let wait_until = tokio::time::Instant::now() + Duration::from_secs(3);
                 loop {
                     tokio::select! {
                         _ = tokio::time::sleep_until(wait_until) => break,
                         Some(cmd) = cmd_rx.recv() => {
-                            if matches!(cmd, UiCommand::ReconnectSignal) {
-                                break;
-                            }
-                            if matches!(cmd, UiCommand::StartRemoteControl { .. }) {
-                                let mut st = shared.lock().unwrap();
-                                st.connecting_hint = None;
-                                st.push_toast("未连接到信令服务器，请检查「服务与网络」配置");
+                            match cmd {
+                                UiCommand::ReconnectSignal => break,
+                                UiCommand::AccountLogout => {
+                                    let mut st = shared.lock().unwrap();
+                                    st.config.auth_token.clear();
+                                    st.config.auth_token_expires_at = 0;
+                                    let _ = storage.save_config(&st.config);
+                                    st.push_toast("已退出登录");
+                                    break;
+                                }
+                                UiCommand::AccountLogin {
+                                    server_host,
+                                    http_port,
+                                    signal_port,
+                                    username,
+                                    password,
+                                } => {
+                                    let _ = perform_account_login(
+                                        server_host,
+                                        http_port,
+                                        signal_port,
+                                        username,
+                                        password,
+                                        &shared,
+                                        &storage,
+                                    ).await;
+                                    break;
+                                }
+                                UiCommand::StartRemoteControl { .. } => {
+                                    let mut st = shared.lock().unwrap();
+                                    st.connecting_hint = None;
+                                    st.push_toast("未连接到信令服务器，请检查「网络与画质」配置");
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -520,10 +764,11 @@ async fn run_engine_loop(
             os_name: "Windows 10+".to_string(),
             local_addrs: lan_addrs,
             version: "1.0.0".to_string(),
+            auth_token: auth_token.clone(),
         });
 
         udp_mux
-            .send_probe(&server_host, signal_port, &device_id)
+            .send_probe(&server_host, signal_port, &device_id, &auth_token)
             .await;
 
         let mut hb_interval = tokio::time::interval(Duration::from_secs(15));
@@ -544,7 +789,7 @@ async fn run_engine_loop(
                         device_id: dev_id.clone(),
                         local_addrs: addrs,
                     });
-                    udp_mux.send_probe(&server_host, signal_port, &dev_id).await;
+                    udp_mux.send_probe(&server_host, signal_port, &dev_id, &auth_token).await;
                     if !saved_ids.is_empty() {
                         let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
                     }
@@ -552,6 +797,46 @@ async fn run_engine_loop(
 
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
+                        UiCommand::AccountLogin {
+                            server_host,
+                            http_port,
+                            signal_port,
+                            username,
+                            password,
+                        } => {
+                            if perform_account_login(
+                                server_host,
+                                http_port,
+                                signal_port,
+                                username,
+                                password,
+                                &shared,
+                                &storage,
+                            )
+                            .await
+                            {
+                                reconnect_requested = true;
+                                break;
+                            }
+                        }
+                        UiCommand::AccountLogout => {
+                            if let Some(vh) = viewer_handle.take() {
+                                let _ = vh.stop_tx.send(true);
+                            }
+                            if let Some(ih) = incoming_handle.take() {
+                                let _ = ih.stop_tx.send(true);
+                            }
+                            let mut st = shared.lock().unwrap();
+                            st.viewer = None;
+                            st.incoming = None;
+                            st.signal_connected = false;
+                            st.config.auth_token.clear();
+                            st.config.auth_token_expires_at = 0;
+                            let _ = storage.save_config(&st.config);
+                            st.push_toast("已退出当前账号");
+                            reconnect_requested = true;
+                            break;
+                        }
                         UiCommand::ReconnectSignal => {
                             reconnect_requested = true;
                             break;
@@ -738,7 +1023,7 @@ async fn run_engine_loop(
                                 st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect()
                             };
                             let probe_p = if udp_probe_port > 0 { udp_probe_port } else { signal_port };
-                            udp_mux.send_probe(&server_host, probe_p, &device_id).await;
+                            udp_mux.send_probe(&server_host, probe_p, &device_id, &auth_token).await;
                             if !saved_ids.is_empty() {
                                 let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
                             }
@@ -1016,6 +1301,19 @@ async fn run_engine_loop(
                             }
                         }
                         SignalMessage::Error { message } => {
+                            if let Some(reason) = message.strip_prefix("AUTH_FAILED:") {
+                                let reason_trim = reason.trim().to_string();
+                                let mut st = shared.lock().unwrap();
+                                st.connecting_hint = None;
+                                st.signal_connected = false;
+                                st.config.auth_token.clear();
+                                st.config.auth_token_expires_at = 0;
+                                st.auth_error = Some(reason_trim.clone());
+                                let _ = storage.save_config(&st.config);
+                                st.push_toast(format!("鉴权失效: {reason_trim}"));
+                                reconnect_requested = true;
+                                break;
+                            }
                             let mut st = shared.lock().unwrap();
                             st.connecting_hint = None;
                             st.push_toast(format!("服务端提示: {message}"));

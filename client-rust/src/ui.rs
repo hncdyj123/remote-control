@@ -188,9 +188,12 @@ pub struct RemoteControlApp {
     history_filter: HistoryFilter,
 
     server_host_edit: String,
+    http_port_edit: String,
     signal_port_edit: String,
     relay_port_edit: String,
     p2p_timeout_edit: u64,
+    login_user_edit: String,
+    login_pass_edit: String,
 
     viewer_texture: Option<(u32, TextureHandle)>,
     viewer_fullscreen: bool,
@@ -223,7 +226,17 @@ impl RemoteControlApp {
     ) -> Self {
         configure_windows_fonts(&cc.egui_ctx);
 
-        let (server_host, signal_port, relay_port, p2p_timeout, my_id_fmt, start_hidden, theme) = {
+        let (
+            server_host,
+            http_port,
+            signal_port,
+            relay_port,
+            p2p_timeout,
+            auth_username,
+            my_id_fmt,
+            start_hidden,
+            theme,
+        ) = {
             let mut st = shared.lock().unwrap();
             st.repaint_ctx = Some(cc.egui_ctx.clone());
             if cfg!(windows) {
@@ -233,9 +246,11 @@ impl RemoteControlApp {
             let hide = launched_by_autostart && st.config.start_minimized_on_autostart;
             (
                 st.config.server_host.clone(),
+                st.config.http_port.to_string(),
                 st.config.signal_port.to_string(),
                 st.config.relay_port.to_string(),
                 st.config.p2p_timeout_ms,
+                st.config.auth_username.clone(),
                 fmt_id,
                 hide,
                 st.config.theme_mode,
@@ -298,9 +313,12 @@ impl RemoteControlApp {
             editing_partner_code: None,
             history_filter: HistoryFilter::All,
             server_host_edit: server_host,
+            http_port_edit: http_port,
             signal_port_edit: signal_port,
             relay_port_edit: relay_port,
             p2p_timeout_edit: p2p_timeout,
+            login_user_edit: auth_username,
+            login_pass_edit: String::new(),
             viewer_texture: None,
             viewer_fullscreen: false,
             viewer_fs_toolbar_pinned: false,
@@ -539,6 +557,13 @@ impl eframe::App for RemoteControlApp {
             }
         }
 
+        let is_logged_in = !self.shared.lock().unwrap().config.auth_token.trim().is_empty();
+        if !is_logged_in {
+            self.render_login_screen(ctx, p);
+            self.render_floating_toast(ctx, p);
+            return;
+        }
+
         // Left Sidebar (200px, matching screenshots: #F5F6F8 Light / #2B2D30 IDEA Dark)
         egui::SidePanel::left("rc_sidebar")
             .exact_width(200.0)
@@ -586,6 +611,155 @@ impl eframe::App for RemoteControlApp {
 }
 
 impl RemoteControlApp {
+    fn render_login_screen(&mut self, ctx: &Context, p: ThemePalette) {
+        let (auth_loading, auth_error) = {
+            let st = self.shared.lock().unwrap();
+            (st.auth_loading, st.auth_error.clone())
+        };
+
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(p.sidebar_bg).inner_margin(Margin::same(24.0)))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(36.0);
+                    Frame::none()
+                        .fill(p.canvas_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .rounding(Rounding::same(12.0))
+                        .inner_margin(Margin::symmetric(32.0, 26.0))
+                        .show(ui, |ui| {
+                            ui.set_width(360.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("远程控制 · 账号登录")
+                                        .size(20.0)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("请使用管理员分配的用户名与密码登录服务器")
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(18.0);
+
+                                ui.label(
+                                    RichText::new("服务器地址与端口")
+                                        .size(12.0)
+                                        .color(p.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.server_host_edit)
+                                            .hint_text("服务器 IP / 域名")
+                                            .desired_width(180.0)
+                                            .margin(Margin::symmetric(8.0, 6.0)),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.http_port_edit)
+                                            .hint_text("21115")
+                                            .desired_width(70.0)
+                                            .margin(Margin::symmetric(8.0, 6.0)),
+                                    )
+                                    .on_hover_text("HTTP 登录端口 (默认 21115)");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.signal_port_edit)
+                                            .hint_text("21116")
+                                            .desired_width(70.0)
+                                            .margin(Margin::symmetric(8.0, 6.0)),
+                                    )
+                                    .on_hover_text("信令端口 (默认 21116)");
+                                });
+
+                                ui.add_space(12.0);
+                                ui.label(RichText::new("用户名").size(12.0).color(p.text_secondary));
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.login_user_edit)
+                                        .hint_text("请输入用户名")
+                                        .desired_width(f32::INFINITY)
+                                        .margin(Margin::symmetric(10.0, 7.0)),
+                                );
+
+                                ui.add_space(12.0);
+                                ui.label(RichText::new("密码").size(12.0).color(p.text_secondary));
+                                ui.add_space(4.0);
+                                let pwd_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.login_pass_edit)
+                                        .password(true)
+                                        .hint_text("请输入密码")
+                                        .desired_width(f32::INFINITY)
+                                        .margin(Margin::symmetric(10.0, 7.0)),
+                                );
+
+                                let mut submit = false;
+                                if pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
+                                    submit = true;
+                                }
+
+                                if let Some(err) = auth_error {
+                                    ui.add_space(10.0);
+                                    ui.label(RichText::new(err).size(12.0).color(p.danger));
+                                }
+
+                                ui.add_space(18.0);
+                                let btn_txt = if auth_loading {
+                                    "正在验证登录..."
+                                } else {
+                                    "登 录"
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !auth_loading,
+                                        egui::Button::new(
+                                            RichText::new(btn_txt)
+                                                .size(14.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(p.accent)
+                                        .stroke(Stroke::NONE)
+                                        .rounding(Rounding::same(7.0))
+                                        .min_size(Vec2::new(ui.available_width(), 38.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    submit = true;
+                                }
+
+                                if submit && !auth_loading {
+                                    let host = self.server_host_edit.trim().to_string();
+                                    let http_p =
+                                        self.http_port_edit.trim().parse::<u16>().unwrap_or(21115);
+                                    let sig_p = self
+                                        .signal_port_edit
+                                        .trim()
+                                        .parse::<u16>()
+                                        .unwrap_or(21116);
+                                    if host.is_empty()
+                                        || self.login_user_edit.trim().is_empty()
+                                        || self.login_pass_edit.is_empty()
+                                    {
+                                        self.shared.lock().unwrap().auth_error =
+                                            Some("请完整填写服务器地址、用户名和密码".to_string());
+                                    } else {
+                                        let _ = self.cmd_tx.send(UiCommand::AccountLogin {
+                                            server_host: host,
+                                            http_port: http_p,
+                                            signal_port: sig_p,
+                                            username: self.login_user_edit.trim().to_string(),
+                                            password: self.login_pass_edit.clone(),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                });
+            });
+    }
+
     fn render_caption_bar(&mut self, ui: &mut Ui, p: ThemePalette) {
         let bar_h = 36.0;
         let full_w = ui.available_width();
@@ -818,6 +992,25 @@ impl RemoteControlApp {
                         Pos2::new(foot_rect.max.x - 10.0, foot_rect.center().y),
                         p.text_muted,
                     );
+
+                    // Account strip above security footer
+                    let cur_user = self.shared.lock().unwrap().config.auth_username.clone();
+                    if !cur_user.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("账号：{}", truncate_text(&cur_user, 9)))
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if link_btn(ui, "退出", p.danger).clicked() {
+                                    self.login_pass_edit.clear();
+                                    let _ = self.cmd_tx.send(UiCommand::AccountLogout);
+                                }
+                            });
+                        });
+                    }
 
                     // Subtle sidebar hint when controlled (full collapsible card is fixed at bottom-right of screen)
                     if let Some((ctrl_name, _, _, _, _)) = incoming_info {

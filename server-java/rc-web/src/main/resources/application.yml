@@ -11,11 +11,14 @@ rc:
     bind-host: ${RC_BIND_HOST:}
     signal-port: ${RC_SIGNAL_PORT:21116}
     relay-port: ${RC_RELAY_PORT:21117}
-    relay-secret: ${RC_RELAY_SECRET:rc-default-hmac-secret-2026}
+    data-dir: ${RC_DATA_DIR:./data}
+    auth-secret: ${RC_AUTH_SECRET:}
+    relay-secret: ${RC_RELAY_SECRET:}
+    admin-password: ${RC_ADMIN_PASSWORD:}
     worker-threads: ${RC_WORKER_THREADS:4}
 
 springdoc:
   api-docs:
-    enabled: true
+    enabled: false
   swagger-ui:
-    path: /swagger-ui.html
+    enabled: false

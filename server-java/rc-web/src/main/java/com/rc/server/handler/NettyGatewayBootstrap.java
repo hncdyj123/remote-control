@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rc.server.common.constant.SignalConstant;
 import com.rc.server.common.exception.ServiceException;
 import com.rc.server.config.ServerProperties;
+import com.rc.server.service.AuthStoreService;
 import com.rc.server.service.DeviceRegistryService;
 import com.rc.server.service.RelaySessionService;
 import io.netty.bootstrap.Bootstrap;
@@ -44,12 +45,15 @@ import org.springframework.stereotype.Component;
 @ConditionalOnProperty(prefix = "rc.server", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class NettyGatewayBootstrap implements SmartLifecycle {
 
+    /**
+     * 管道内空闲检测处理器名称.
+     */
+    public static final String IDLE_HANDLER_NAME = "idleHandler";
+
     private static final int BOSS_THREADS = 1;
     private static final int DEFAULT_WORKERS = 4;
     private static final int CLEANER_THREADS = 1;
     private static final long CLEAN_INTERVAL_SEC = 30L;
-    private static final int SIGNAL_IDLE_SEC = 90;
-    private static final int RELAY_IDLE_SEC = 120;
     private static final int INITIAL_SLOT_CAPACITY = 64;
 
     @Resource
@@ -57,6 +61,9 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
 
     @Resource
     private ServerProperties serverProperties;
+
+    @Resource
+    private AuthStoreService authStoreService;
 
     @Resource
     private DeviceRegistryService deviceRegistryService;
@@ -103,7 +110,8 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
                         @Override
                         protected void initChannel(SocketChannel ch) {
                             ch.pipeline()
-                                    .addLast(new IdleStateHandler(SIGNAL_IDLE_SEC, 0, 0))
+                                    .addLast(IDLE_HANDLER_NAME,
+                                            new IdleStateHandler(SignalConstant.HANDSHAKE_TIMEOUT_SEC, 0, 0))
                                     .addLast(new LengthFieldBasedFrameDecoder(
                                             SignalConstant.MAX_SIGNAL_FRAME_BYTES,
                                             0,
@@ -114,6 +122,7 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
                                     .addLast(new SignalChannelHandler(
                                             objectMapper,
                                             serverProperties,
+                                            authStoreService,
                                             deviceRegistryService,
                                             relaySessionService,
                                             connCounter.getAndIncrement()));
@@ -121,7 +130,8 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
                     });
             signalTcpChannel = signalBootstrap.bind(signalBind).sync().channel();
 
-            UdpProbeHandler udpProbeHandler = new UdpProbeHandler(objectMapper, deviceRegistryService);
+            UdpProbeHandler udpProbeHandler = new UdpProbeHandler(
+                    objectMapper, authStoreService, deviceRegistryService);
             Bootstrap udpBootstrap = new Bootstrap()
                     .group(workerGroup)
                     .channel(NioDatagramChannel.class)
@@ -137,7 +147,8 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
                         @Override
                         protected void initChannel(SocketChannel ch) {
                             ch.pipeline()
-                                    .addLast(new IdleStateHandler(0, 0, RELAY_IDLE_SEC))
+                                    .addLast(IDLE_HANDLER_NAME,
+                                            new IdleStateHandler(SignalConstant.HANDSHAKE_TIMEOUT_SEC, 0, 0))
                                     .addLast(new LengthFieldBasedFrameDecoder(
                                             SignalConstant.MAX_RELAY_FRAME_BYTES,
                                             0,
@@ -147,7 +158,7 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
                                     .addLast(new LengthFieldPrepender(SignalConstant.LENGTH_FIELD_BYTES))
                                     .addLast(new RelayChannelHandler(
                                             objectMapper,
-                                            serverProperties,
+                                            authStoreService,
                                             relaySessionService,
                                             pendingSlots));
                         }
@@ -162,7 +173,7 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
 
             running = true;
             if (log.isInfoEnabled()) {
-                log.info("RemoteControl Java Server 启动成功 | Signal TCP/UDP={} | Relay TCP={}",
+                log.info("RemoteControl Java Server 启动成功（已开启全端口鉴权） | Signal TCP/UDP={} | Relay TCP={}",
                         serverProperties.getSignalPort(), serverProperties.getRelayPort());
             }
         } catch (InterruptedException ex) {
@@ -183,6 +194,8 @@ public class NettyGatewayBootstrap implements SmartLifecycle {
     private void runPeriodicCleanup() {
         try {
             deviceRegistryService.cleanExpiredEntries();
+            relaySessionService.cleanExpiredTokens();
+            authStoreService.cleanupGuards();
             long now = System.currentTimeMillis();
             synchronized (pendingSlots) {
                 pendingSlots.entrySet().removeIf(e -> e.getValue().closeIfExpired(now));

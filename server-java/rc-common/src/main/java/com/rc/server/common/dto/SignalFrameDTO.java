@@ -182,6 +182,21 @@ public class SignalFrameDTO {
     private String relayToken;
 
     /**
+     * 客户端登录获取的访问令牌（REGISTER 帧携带）.
+     */
+    private String authToken;
+
+    /**
+     * UDP 探测时间戳（毫秒）.
+     */
+    private Long ts;
+
+    /**
+     * UDP 探测 HMAC-SHA256 截断签名.
+     */
+    private String sig;
+
+    /**
      * 错误消息描述.
      */
     private String message;

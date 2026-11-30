@@ -44,9 +44,69 @@ public final class SignalConstant {
     public static final long PENDING_RELAY_EXPIRE_MS = 20_000L;
 
     /**
-     * 中继令牌有效期毫秒数（10 分钟）.
+     * 中继令牌有效期毫秒数（2 分钟，一次性消费）.
      */
-    public static final long RELAY_TOKEN_TTL_MS = 600_000L;
+    public static final long RELAY_TOKEN_TTL_MS = 120_000L;
+
+    /**
+     * 访问令牌有效期毫秒数（30 天）.
+     */
+    public static final long ACCESS_TOKEN_TTL_MS = 30L * 24L * 3600L * 1000L;
+
+    /**
+     * UDP 探测时间戳允许偏差毫秒数（±120 秒）.
+     */
+    public static final long UDP_PROBE_SKEW_MS = 120_000L;
+
+    /**
+     * 首包鉴权握手超时秒数（5 秒）.
+     */
+    public static final int HANDSHAKE_TIMEOUT_SEC = 5;
+
+    /**
+     * 单次 QUERY_ONLINE 最大查询设备数.
+     */
+    public static final int MAX_QUERY_ONLINE_SIZE = 50;
+
+    /**
+     * 鉴权失败错误消息前缀.
+     */
+    public static final String AUTH_FAILED_PREFIX = "AUTH_FAILED: ";
+
+    /**
+     * 管理员角色标识.
+     */
+    public static final String ROLE_ADMIN = "admin";
+
+    /**
+     * 普通用户角色标识.
+     */
+    public static final String ROLE_USER = "user";
+
+    /**
+     * 默认管理员用户名.
+     */
+    public static final String DEFAULT_ADMIN_USERNAME = "admin";
+
+    /**
+     * HTTP 400 参数错误状态码.
+     */
+    public static final int HTTP_BAD_REQUEST = 400;
+
+    /**
+     * HTTP 401 未认证状态码.
+     */
+    public static final int HTTP_UNAUTHORIZED = 401;
+
+    /**
+     * HTTP 403 无权限状态码.
+     */
+    public static final int HTTP_FORBIDDEN = 403;
+
+    /**
+     * HTTP 429 频率限制状态码.
+     */
+    public static final int HTTP_TOO_MANY_REQUESTS = 429;
 
     /**
      * UDP 探测消息类型.

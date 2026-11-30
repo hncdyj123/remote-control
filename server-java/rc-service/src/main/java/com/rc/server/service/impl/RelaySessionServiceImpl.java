@@ -1,7 +1,10 @@
 package com.rc.server.service.impl;
 
+import com.rc.server.common.constant.SignalConstant;
 import com.rc.server.common.util.RelayTokenUtil;
 import com.rc.server.service.RelaySessionService;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.springframework.stereotype.Service;
 
@@ -14,16 +17,30 @@ import org.springframework.stereotype.Service;
 @Service
 public class RelaySessionServiceImpl implements RelaySessionService {
 
+    private static final int INITIAL_TOKEN_CAPACITY = 128;
+
     private final AtomicLong activeRelays = new AtomicLong(0L);
+    private final Map<String, Long> consumedTokens = new ConcurrentHashMap<>(INITIAL_TOKEN_CAPACITY);
 
     @Override
-    public String issueRelayToken(String secret, String sessionId) {
-        return RelayTokenUtil.issueToken(secret, sessionId);
+    public String issueRelayToken(String secret, String sessionId, String deviceId, String role) {
+        return RelayTokenUtil.issueToken(secret, sessionId, deviceId, role);
     }
 
     @Override
-    public boolean verifyRelayToken(String secret, String sessionId, String token) {
-        return RelayTokenUtil.verifyToken(secret, sessionId, token);
+    public boolean verifyAndConsumeRelayToken(
+            String secret, String sessionId, String deviceId, String role, String token) {
+        if (!RelayTokenUtil.verifyToken(secret, sessionId, deviceId, role, token)) {
+            return false;
+        }
+        long expireAt = System.currentTimeMillis() + SignalConstant.RELAY_TOKEN_TTL_MS;
+        return consumedTokens.putIfAbsent(token, expireAt) == null;
+    }
+
+    @Override
+    public void cleanExpiredTokens() {
+        long now = System.currentTimeMillis();
+        consumedTokens.entrySet().removeIf(entry -> entry.getValue() <= now);
     }
 
     @Override

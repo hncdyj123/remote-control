@@ -617,145 +617,269 @@ impl RemoteControlApp {
             (st.auth_loading, st.auth_error.clone())
         };
 
-        egui::CentralPanel::default()
-            .frame(Frame::none().fill(p.sidebar_bg).inner_margin(Margin::same(24.0)))
+        // 左侧品牌展示面板（290px，铺满左侧整高）
+        egui::SidePanel::left("rc_login_brand_panel")
+            .exact_width(290.0)
+            .resizable(false)
+            .frame(Frame::none().fill(p.sidebar_bg).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
+                let full_rect = ui.max_rect();
+                let painter = ui.painter();
+
+                // 右侧细分隔线
+                painter.line_segment(
+                    [full_rect.right_top(), full_rect.right_bottom()],
+                    Stroke::new(1.0_f32, p.border),
+                );
+
+                // 顶部柔和品牌强调条
+                let accent_bar = Rect::from_min_size(
+                    full_rect.min,
+                    Vec2::new(full_rect.width(), 4.0),
+                );
+                painter.rect_filled(accent_bar, Rounding::ZERO, p.accent);
+
+                ui.add_space(74.0);
+                ui.vertical(|ui| {
+                    ui.set_width(full_rect.width());
+                    let pad_x = 32.0;
+
+                    // 品牌徽标图标
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad_x);
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(icon_rect, Rounding::same(12.0), p.accent);
+                        let c = icon_rect.center();
+                        let monitor = Rect::from_center_size(
+                            Pos2::new(c.x, c.y - 2.0),
+                            Vec2::new(22.0, 15.0),
+                        );
+                        ui.painter().rect_stroke(
+                            monitor,
+                            Rounding::same(2.5),
+                            Stroke::new(2.0_f32, Color32::WHITE),
+                        );
+                        ui.painter().line_segment(
+                            [Pos2::new(c.x - 6.0, c.y + 9.0), Pos2::new(c.x + 6.0, c.y + 9.0)],
+                            Stroke::new(2.0_f32, Color32::WHITE),
+                        );
+                    });
+
+                    ui.add_space(18.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad_x);
+                        ui.label(
+                            RichText::new("RemoteControl")
+                                .size(22.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad_x);
+                        ui.label(
+                            RichText::new("安全高效的远程协助与设备管理")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                    });
+
                     ui.add_space(36.0);
-                    Frame::none()
-                        .fill(p.canvas_bg)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::symmetric(32.0, 26.0))
-                        .show(ui, |ui| {
-                            ui.set_width(360.0);
+                    let features = [
+                        ("端到端加密传输", "X25519 密钥协商 + 会话级密文保护"),
+                        ("多端口令牌鉴权", "全链路身份认证与防扫描拦截"),
+                        ("极速直连与中继", "局域网 / P2P 高帧率直连自动切换"),
+                    ];
+                    for (title, desc) in features {
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad_x);
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                Pos2::new(dot_rect.center().x, dot_rect.min.y + 8.0),
+                                3.5,
+                                p.accent,
+                            );
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("远程控制 · 账号登录")
-                                        .size(20.0)
+                                    RichText::new(title)
+                                        .size(13.0)
                                         .strong()
                                         .color(p.text_primary),
                                 );
-                                ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("请使用管理员分配的用户名与密码登录服务器")
-                                        .size(12.0)
-                                        .color(p.text_muted),
+                                    RichText::new(desc).size(11.5).color(p.text_muted),
                                 );
-                                ui.add_space(18.0);
-
-                                ui.label(
-                                    RichText::new("服务器地址与端口")
-                                        .size(12.0)
-                                        .color(p.text_secondary),
-                                );
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.server_host_edit)
-                                            .hint_text("服务器 IP / 域名")
-                                            .desired_width(180.0)
-                                            .margin(Margin::symmetric(8.0, 6.0)),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.http_port_edit)
-                                            .hint_text("21115")
-                                            .desired_width(70.0)
-                                            .margin(Margin::symmetric(8.0, 6.0)),
-                                    )
-                                    .on_hover_text("HTTP 登录端口 (默认 21115)");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.signal_port_edit)
-                                            .hint_text("21116")
-                                            .desired_width(70.0)
-                                            .margin(Margin::symmetric(8.0, 6.0)),
-                                    )
-                                    .on_hover_text("信令端口 (默认 21116)");
-                                });
-
-                                ui.add_space(12.0);
-                                ui.label(RichText::new("用户名").size(12.0).color(p.text_secondary));
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.login_user_edit)
-                                        .hint_text("请输入用户名")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10.0, 7.0)),
-                                );
-
-                                ui.add_space(12.0);
-                                ui.label(RichText::new("密码").size(12.0).color(p.text_secondary));
-                                ui.add_space(4.0);
-                                let pwd_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.login_pass_edit)
-                                        .password(true)
-                                        .hint_text("请输入密码")
-                                        .desired_width(f32::INFINITY)
-                                        .margin(Margin::symmetric(10.0, 7.0)),
-                                );
-
-                                let mut submit = false;
-                                if pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                                {
-                                    submit = true;
-                                }
-
-                                if let Some(err) = auth_error {
-                                    ui.add_space(10.0);
-                                    ui.label(RichText::new(err).size(12.0).color(p.danger));
-                                }
-
-                                ui.add_space(18.0);
-                                let btn_txt = if auth_loading {
-                                    "正在验证登录..."
-                                } else {
-                                    "登 录"
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !auth_loading,
-                                        egui::Button::new(
-                                            RichText::new(btn_txt)
-                                                .size(14.0)
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(p.accent)
-                                        .stroke(Stroke::NONE)
-                                        .rounding(Rounding::same(7.0))
-                                        .min_size(Vec2::new(ui.available_width(), 38.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    submit = true;
-                                }
-
-                                if submit && !auth_loading {
-                                    let host = self.server_host_edit.trim().to_string();
-                                    let http_p =
-                                        self.http_port_edit.trim().parse::<u16>().unwrap_or(21115);
-                                    let sig_p = self
-                                        .signal_port_edit
-                                        .trim()
-                                        .parse::<u16>()
-                                        .unwrap_or(21116);
-                                    if host.is_empty()
-                                        || self.login_user_edit.trim().is_empty()
-                                        || self.login_pass_edit.is_empty()
-                                    {
-                                        self.shared.lock().unwrap().auth_error =
-                                            Some("请完整填写服务器地址、用户名和密码".to_string());
-                                    } else {
-                                        let _ = self.cmd_tx.send(UiCommand::AccountLogin {
-                                            server_host: host,
-                                            http_port: http_p,
-                                            signal_port: sig_p,
-                                            username: self.login_user_edit.trim().to_string(),
-                                            password: self.login_pass_edit.clone(),
-                                        });
-                                    }
-                                }
                             });
                         });
+                        ui.add_space(14.0);
+                    }
+                });
+            });
+
+        // 右侧登录表单画布（铺满剩余全部壳体空间）
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(p.canvas_bg).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                let avail = ui.available_size();
+                let form_w = (avail.x - 96.0).clamp(300.0, 380.0);
+                let side_pad = ((avail.x - form_w) * 0.5).max(24.0);
+                let content_est_h = if auth_error.is_some() { 388.0 } else { 362.0 };
+                let top_pad = ((avail.y - content_est_h) * 0.5).max(32.0);
+
+                ui.add_space(top_pad);
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(form_w);
+
+                        ui.label(
+                            RichText::new("账号登录")
+                                .size(22.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("请使用管理员分配的用户名与密码登录服务器")
+                                .size(12.5)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(24.0);
+
+                        ui.label(
+                            RichText::new("服务器地址与端口")
+                                .size(12.5)
+                                .color(p.text_secondary),
+                        );
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            let port_w = 72.0;
+                            let host_w = (form_w - port_w * 2.0 - 16.0).max(120.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.server_host_edit)
+                                    .hint_text("服务器 IP / 域名")
+                                    .desired_width(host_w)
+                                    .margin(Margin::symmetric(10.0, 7.0)),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.http_port_edit)
+                                    .hint_text("21115")
+                                    .desired_width(port_w)
+                                    .margin(Margin::symmetric(8.0, 7.0)),
+                            )
+                            .on_hover_text("HTTP 登录端口 (默认 21115)");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.signal_port_edit)
+                                    .hint_text("21116")
+                                    .desired_width(port_w)
+                                    .margin(Margin::symmetric(8.0, 7.0)),
+                            )
+                            .on_hover_text("信令端口 (默认 21116)");
+                        });
+
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("用户名").size(12.5).color(p.text_secondary));
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.login_user_edit)
+                                .hint_text("请输入用户名")
+                                .desired_width(form_w)
+                                .margin(Margin::symmetric(10.0, 8.0)),
+                        );
+
+                        ui.add_space(14.0);
+                        ui.label(RichText::new("密码").size(12.5).color(p.text_secondary));
+                        ui.add_space(5.0);
+                        let pwd_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.login_pass_edit)
+                                .password(true)
+                                .hint_text("请输入密码")
+                                .desired_width(form_w)
+                                .margin(Margin::symmetric(10.0, 8.0)),
+                        );
+
+                        let mut submit = false;
+                        if pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            submit = true;
+                        }
+
+                        if let Some(err) = auth_error {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(err).size(12.0).color(p.danger));
+                        }
+
+                        ui.add_space(24.0);
+
+                        // 居中登录按钮 + 按钮内“登录”二字像素级水平垂直居中
+                        let btn_w = 220.0_f32.min(form_w);
+                        let btn_h = 40.0;
+                        let btn_left_pad = ((form_w - btn_w) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(btn_left_pad);
+                            let sense = if auth_loading {
+                                Sense::hover()
+                            } else {
+                                Sense::click()
+                            };
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(Vec2::new(btn_w, btn_h), sense);
+                            let btn_bg = if auth_loading {
+                                p.accent_disabled
+                            } else if btn_resp.hovered() {
+                                p.accent_hover
+                            } else {
+                                p.accent
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, Rounding::same(8.0), btn_bg);
+                            let btn_txt = if auth_loading {
+                                "正在登录..."
+                            } else {
+                                "登录"
+                            };
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                btn_txt,
+                                FontId::proportional(14.5),
+                                Color32::WHITE,
+                            );
+                            if !auth_loading && btn_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if !auth_loading && btn_resp.clicked() {
+                                submit = true;
+                            }
+                        });
+
+                        if submit && !auth_loading {
+                            let host = self.server_host_edit.trim().to_string();
+                            let http_p =
+                                self.http_port_edit.trim().parse::<u16>().unwrap_or(21115);
+                            let sig_p =
+                                self.signal_port_edit.trim().parse::<u16>().unwrap_or(21116);
+                            if host.is_empty()
+                                || self.login_user_edit.trim().is_empty()
+                                || self.login_pass_edit.is_empty()
+                            {
+                                self.shared.lock().unwrap().auth_error =
+                                    Some("请完整填写服务器地址、用户名和密码".to_string());
+                            } else {
+                                let _ = self.cmd_tx.send(UiCommand::AccountLogin {
+                                    server_host: host,
+                                    http_port: http_p,
+                                    signal_port: sig_p,
+                                    username: self.login_user_edit.trim().to_string(),
+                                    password: self.login_pass_edit.clone(),
+                                });
+                            }
+                        }
+                    });
                 });
             });
     }

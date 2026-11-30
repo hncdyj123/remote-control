@@ -37,6 +37,8 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
     public String registerDevice(
             SignalFrameDTO frame,
             String publicTcpAddr,
+            String ownerUsername,
+            String authToken,
             long connSeq,
             Consumer<SignalFrameDTO> frameSender,
             Runnable closer) {
@@ -51,6 +53,8 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
                 normId,
                 DeviceIdUtil.resolveDeviceName(normId, frame.getDeviceName()),
                 frame.getOsName() == null ? "" : frame.getOsName(),
+                ownerUsername == null ? "" : ownerUsername,
+                authToken == null ? "" : authToken,
                 publicTcpAddr,
                 inheritedUdp,
                 frame.getLocalAddrs() == null ? Collections.emptyList() : frame.getLocalAddrs(),
@@ -60,7 +64,7 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
                 closer);
         deviceMap.put(normId, node);
         if (log.isInfoEnabled()) {
-            log.info("设备注册上线: deviceId={}, tcpAddr={}", normId, publicTcpAddr);
+            log.info("设备注册上线: deviceId={}, user={}, tcpAddr={}", normId, ownerUsername, publicTcpAddr);
         }
         return normId;
     }
@@ -100,6 +104,13 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
     }
 
     @Override
+    public String getAuthToken(String rawDeviceId) {
+        String normId = DeviceIdUtil.normalize(rawDeviceId);
+        OnlineDeviceNode node = deviceMap.get(normId);
+        return node == null ? null : node.authToken;
+    }
+
+    @Override
     public void unregisterIfMatch(String normalizedId, long connSeq) {
         if (normalizedId == null || normalizedId.isEmpty()) {
             return;
@@ -130,14 +141,35 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
     }
 
     @Override
+    public int kickDevicesByOwner(String username) {
+        if (username == null || username.trim().isEmpty()) {
+            return 0;
+        }
+        List<String> targetIds = new ArrayList<>();
+        for (OnlineDeviceNode node : deviceMap.values()) {
+            if (username.equals(node.ownerUsername)) {
+                targetIds.add(node.deviceId);
+            }
+        }
+        int kicked = 0;
+        for (String id : targetIds) {
+            if (kickDevice(id)) {
+                kicked++;
+            }
+        }
+        return kicked;
+    }
+
+    @Override
     public Map<String, String> queryOnlineMap(List<String> deviceIds) {
         if (deviceIds == null || deviceIds.isEmpty()) {
             return Collections.emptyMap();
         }
-        int capacity = (int) (deviceIds.size() / 0.75F) + 1;
+        int limit = Math.min(deviceIds.size(), SignalConstant.MAX_QUERY_ONLINE_SIZE);
+        int capacity = (int) (limit / 0.75F) + 1;
         Map<String, String> result = new HashMap<>(capacity);
-        for (String id : deviceIds) {
-            String normId = DeviceIdUtil.normalize(id);
+        for (int i = 0; i < limit; i++) {
+            String normId = DeviceIdUtil.normalize(deviceIds.get(i));
             OnlineDeviceNode node = deviceMap.get(normId);
             if (node != null) {
                 result.put(normId, node.deviceName);
@@ -189,16 +221,19 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
     public List<OnlineDeviceVO> listOnlineDevices() {
         List<OnlineDeviceVO> list = new ArrayList<>(deviceMap.size());
         for (OnlineDeviceNode node : deviceMap.values()) {
-            list.add(OnlineDeviceVO.builder()
-                    .deviceId(node.deviceId)
-                    .deviceName(node.deviceName)
-                    .osName(node.osName)
-                    .publicTcpAddr(node.publicTcpAddr)
-                    .publicUdpAddr(node.publicUdpAddr)
-                    .localAddrs(node.localAddrs)
-                    .build());
+            list.add(toOnlineVo(node));
         }
         return list;
+    }
+
+    @Override
+    public Map<String, OnlineDeviceVO> mapOnlineDevices() {
+        int capacity = (int) (deviceMap.size() / 0.75F) + 1;
+        Map<String, OnlineDeviceVO> map = new HashMap<>(capacity);
+        for (OnlineDeviceNode node : deviceMap.values()) {
+            map.put(node.deviceId, toOnlineVo(node));
+        }
+        return map;
     }
 
     @Override
@@ -215,10 +250,23 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
                 now - entry.getValue().getCreatedAtMs() > SignalConstant.SESSION_EXPIRE_MS);
     }
 
+    private OnlineDeviceVO toOnlineVo(OnlineDeviceNode node) {
+        return OnlineDeviceVO.builder()
+                .deviceId(node.deviceId)
+                .deviceName(node.deviceName)
+                .osName(node.osName)
+                .publicTcpAddr(node.publicTcpAddr)
+                .publicUdpAddr(node.publicUdpAddr)
+                .localAddrs(node.localAddrs)
+                .build();
+    }
+
     private static final class OnlineDeviceNode {
         private final String deviceId;
         private final String deviceName;
         private final String osName;
+        private final String ownerUsername;
+        private final String authToken;
         private final String publicTcpAddr;
         private volatile String publicUdpAddr;
         private volatile List<String> localAddrs;
@@ -231,6 +279,8 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
                 String deviceId,
                 String deviceName,
                 String osName,
+                String ownerUsername,
+                String authToken,
                 String publicTcpAddr,
                 String publicUdpAddr,
                 List<String> localAddrs,
@@ -241,6 +291,8 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
             this.deviceId = deviceId;
             this.deviceName = deviceName;
             this.osName = osName;
+            this.ownerUsername = ownerUsername;
+            this.authToken = authToken;
             this.publicTcpAddr = publicTcpAddr;
             this.publicUdpAddr = publicUdpAddr;
             this.localAddrs = localAddrs;

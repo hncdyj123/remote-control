@@ -31,9 +31,24 @@ public class ServerProperties {
     private Integer relayPort;
 
     /**
-     * 中继令牌 HMAC 密钥.
+     * 持久化数据目录.
+     */
+    private String dataDir;
+
+    /**
+     * 访问令牌 HMAC 密钥（留空自动生成并持久化）.
+     */
+    private String authSecret;
+
+    /**
+     * 中继令牌 HMAC 密钥（留空自动生成并持久化）.
      */
     private String relaySecret;
+
+    /**
+     * 默认管理员初始密码（留空首次启动自动生成并打印）.
+     */
+    private String adminPassword;
 
     /**
      * Netty 工作线程数.

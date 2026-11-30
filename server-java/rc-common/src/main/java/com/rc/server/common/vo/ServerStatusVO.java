@@ -46,4 +46,9 @@ public class ServerStatusVO {
      * 已运行秒数.
      */
     private Long uptimeSeconds;
+
+    /**
+     * 当前被防扫描拦截的 IP 数量.
+     */
+    private Integer bannedIpCount;
 }

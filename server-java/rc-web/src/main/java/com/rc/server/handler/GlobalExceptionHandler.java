@@ -1,8 +1,11 @@
 package com.rc.server.handler;
 
+import com.rc.server.common.constant.SignalConstant;
 import com.rc.server.common.core.AjaxResult;
 import com.rc.server.common.exception.ServiceException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.validation.BindException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
@@ -19,19 +22,18 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
-    private static final int BAD_REQUEST_CODE = 400;
-
     /**
-     * 处理自定义业务异常.
+     * 处理自定义业务异常，透传 400/401/403/429 等标准 HTTP 状态码.
      *
      * @param ex 业务异常
      * @return 统一错误响应
      */
     @ExceptionHandler(ServiceException.class)
-    public AjaxResult<Void> handleServiceException(ServiceException ex) {
+    public ResponseEntity<AjaxResult<Void>> handleServiceException(ServiceException ex) {
         log.warn("业务异常: {}", ex.getMessage());
         int code = ex.getCode() == null ? AjaxResult.ERROR_CODE : ex.getCode();
-        return AjaxResult.error(code, ex.getMessage());
+        HttpStatus status = resolveHttpStatus(code);
+        return ResponseEntity.status(status).body(AjaxResult.error(code, ex.getMessage()));
     }
 
     /**
@@ -41,10 +43,10 @@ public class GlobalExceptionHandler {
      * @return 统一错误响应
      */
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public AjaxResult<Void> handleValidException(MethodArgumentNotValidException ex) {
+    public ResponseEntity<AjaxResult<Void>> handleValidException(MethodArgumentNotValidException ex) {
         FieldError fieldError = ex.getBindingResult().getFieldError();
         String msg = fieldError == null ? "请求参数不合法" : fieldError.getDefaultMessage();
-        return AjaxResult.error(BAD_REQUEST_CODE, msg);
+        return ResponseEntity.badRequest().body(AjaxResult.error(SignalConstant.HTTP_BAD_REQUEST, msg));
     }
 
     /**
@@ -54,10 +56,10 @@ public class GlobalExceptionHandler {
      * @return 统一错误响应
      */
     @ExceptionHandler(BindException.class)
-    public AjaxResult<Void> handleBindException(BindException ex) {
+    public ResponseEntity<AjaxResult<Void>> handleBindException(BindException ex) {
         FieldError fieldError = ex.getBindingResult().getFieldError();
         String msg = fieldError == null ? "请求参数绑定失败" : fieldError.getDefaultMessage();
-        return AjaxResult.error(BAD_REQUEST_CODE, msg);
+        return ResponseEntity.badRequest().body(AjaxResult.error(SignalConstant.HTTP_BAD_REQUEST, msg));
     }
 
     /**
@@ -67,8 +69,24 @@ public class GlobalExceptionHandler {
      * @return 统一错误响应
      */
     @ExceptionHandler(Exception.class)
-    public AjaxResult<Void> handleUnexpectedException(Exception ex) {
+    public ResponseEntity<AjaxResult<Void>> handleUnexpectedException(Exception ex) {
         log.error("系统未预期异常", ex);
-        return AjaxResult.error("服务器内部繁忙，请稍后重试");
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(AjaxResult.error("服务器内部繁忙，请稍后重试"));
+    }
+
+    private HttpStatus resolveHttpStatus(int code) {
+        switch (code) {
+            case SignalConstant.HTTP_BAD_REQUEST:
+                return HttpStatus.BAD_REQUEST;
+            case SignalConstant.HTTP_UNAUTHORIZED:
+                return HttpStatus.UNAUTHORIZED;
+            case SignalConstant.HTTP_FORBIDDEN:
+                return HttpStatus.FORBIDDEN;
+            case SignalConstant.HTTP_TOO_MANY_REQUESTS:
+                return HttpStatus.TOO_MANY_REQUESTS;
+            default:
+                return HttpStatus.OK;
+        }
     }
 }

@@ -20,6 +20,8 @@ public interface DeviceRegistryService {
      *
      * @param frame         注册请求帧
      * @param publicTcpAddr 客户端公网 TCP 地址
+     * @param ownerUsername 归属用户名
+     * @param authToken     当前连接鉴权令牌（用于校验 UDP 探测签名）
      * @param connSeq       连接唯一序号
      * @param frameSender   下行信令发送器
      * @param closer        底层连接关闭器
@@ -28,6 +30,8 @@ public interface DeviceRegistryService {
     String registerDevice(
             SignalFrameDTO frame,
             String publicTcpAddr,
+            String ownerUsername,
+            String authToken,
             long connSeq,
             Consumer<SignalFrameDTO> frameSender,
             Runnable closer);
@@ -58,6 +62,14 @@ public interface DeviceRegistryService {
     String getPublicUdpAddr(String rawDeviceId);
 
     /**
+     * 获取当前在线设备关联的访问令牌（用于 UDP 探测 HMAC 校验）.
+     *
+     * @param rawDeviceId 设备识别码
+     * @return 访问令牌，不在线返回 null
+     */
+    String getAuthToken(String rawDeviceId);
+
+    /**
      * 按连接序号移除断开的设备.
      *
      * @param normalizedId 规范化识别码
@@ -74,7 +86,15 @@ public interface DeviceRegistryService {
     boolean kickDevice(String rawDeviceId);
 
     /**
-     * 批量查询指定识别码的在线状态.
+     * 强制指定用户下的所有在线设备下线.
+     *
+     * @param username 归属用户名
+     * @return 下线设备数量
+     */
+    int kickDevicesByOwner(String username);
+
+    /**
+     * 批量查询指定识别码的在线状态（单次上限 50 个）.
      *
      * @param deviceIds 待查识别码列表
      * @return 在线设备映射（识别码 -> 设备名）
@@ -126,6 +146,13 @@ public interface DeviceRegistryService {
      * @return 在线设备列表
      */
     List<OnlineDeviceVO> listOnlineDevices();
+
+    /**
+     * 获取在线设备映射表（deviceId -> OnlineDeviceVO）.
+     *
+     * @return 在线设备映射
+     */
+    Map<String, OnlineDeviceVO> mapOnlineDevices();
 
     /**
      * 清理过期设备与超时会话.

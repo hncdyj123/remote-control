@@ -728,8 +728,8 @@ impl RemoteControlApp {
                 let avail = ui.available_size();
                 let form_w = (avail.x - 96.0).clamp(300.0, 380.0);
                 let side_pad = ((avail.x - form_w) * 0.5).max(24.0);
-                let content_est_h = if auth_error.is_some() { 456.0 } else { 432.0 };
-                let top_pad = ((avail.y - content_est_h) * 0.5).max(20.0);
+                let content_est_h = if auth_error.is_some() { 410.0 } else { 386.0 };
+                let top_pad = ((avail.y - content_est_h) * 0.5).max(28.0);
 
                 ui.add_space(top_pad);
                 ui.horizontal(|ui| {
@@ -739,78 +739,64 @@ impl RemoteControlApp {
 
                         ui.label(
                             RichText::new("账号登录")
-                                .size(21.0)
+                                .size(22.0)
                                 .strong()
                                 .color(p.text_primary),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                         ui.label(
-                            RichText::new("请填写服务器连接信息并使用管理员分配的账号登录")
+                            RichText::new("登录成功后将由服务端自动下发信令与中继端口")
                                 .size(12.0)
                                 .color(p.text_muted),
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(22.0);
 
                         ui.label(
                             RichText::new("服务器地址")
-                                .size(12.0)
+                                .size(12.5)
                                 .color(p.text_secondary),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.server_host_edit)
                                 .hint_text("请输入服务器 IP 或域名")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 6.5)),
+                                .margin(Margin::symmetric(10.0, 7.5)),
                         );
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         ui.label(
                             RichText::new("登录认证端口（HTTP，默认 21115）")
-                                .size(12.0)
+                                .size(12.5)
                                 .color(p.text_secondary),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(5.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.http_port_edit)
                                 .hint_text("21115")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 6.5)),
+                                .margin(Margin::symmetric(10.0, 7.5)),
                         );
 
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("信令通信端口（TCP/UDP，默认 21116）")
-                                .size(12.0)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.signal_port_edit)
-                                .hint_text("21116")
-                                .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 6.5)),
-                        );
-
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("用户名").size(12.0).color(p.text_secondary));
-                        ui.add_space(4.0);
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("用户名").size(12.5).color(p.text_secondary));
+                        ui.add_space(5.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.login_user_edit)
                                 .hint_text("请输入用户名")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 6.5)),
+                                .margin(Margin::symmetric(10.0, 7.5)),
                         );
 
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("密码").size(12.0).color(p.text_secondary));
-                        ui.add_space(4.0);
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("密码").size(12.5).color(p.text_secondary));
+                        ui.add_space(5.0);
                         let pwd_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.login_pass_edit)
                                 .password(true)
                                 .hint_text("请输入密码")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 6.5)),
+                                .margin(Margin::symmetric(10.0, 7.5)),
                         );
 
                         let mut submit = false;
@@ -819,11 +805,11 @@ impl RemoteControlApp {
                         }
 
                         if let Some(err) = auth_error {
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.label(RichText::new(err).size(12.0).color(p.danger));
                         }
 
-                        ui.add_space(18.0);
+                        ui.add_space(22.0);
 
                         // 居中登录按钮 + 按钮内“登录”二字像素级水平垂直居中
                         let btn_w = 220.0_f32.min(form_w);
@@ -2545,26 +2531,28 @@ impl RemoteControlApp {
                                 ui.end_row();
 
                                 ui.label(
-                                    RichText::new("信令 / NAT 端口")
+                                    RichText::new("登录认证端口")
                                         .size(12.5)
                                         .color(p.text_secondary),
                                 );
                                 ui.horizontal(|ui| {
                                     ui.add(
-                                        egui::TextEdit::singleline(&mut self.signal_port_edit)
-                                            .desired_width(82.0)
+                                        egui::TextEdit::singleline(&mut self.http_port_edit)
+                                            .hint_text("21115")
+                                            .desired_width(96.0)
                                             .margin(Margin::symmetric(8.0, 5.0)),
                                     );
-                                    ui.add_space(12.0);
+                                    let (cur_sig, cur_rel) = {
+                                        let st = self.shared.lock().unwrap();
+                                        (st.config.signal_port, st.config.relay_port)
+                                    };
+                                    ui.add_space(10.0);
                                     ui.label(
-                                        RichText::new("中继端口")
-                                            .size(12.5)
-                                            .color(p.text_secondary),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.relay_port_edit)
-                                            .desired_width(82.0)
-                                            .margin(Margin::symmetric(8.0, 5.0)),
+                                        RichText::new(format!(
+                                            "信令 {cur_sig} / 中继 {cur_rel}（登录自动下发）"
+                                        ))
+                                        .size(11.5)
+                                        .color(p.text_muted),
                                     );
                                 });
                                 ui.end_row();
@@ -2649,12 +2637,10 @@ impl RemoteControlApp {
                         if primary_btn(ui, "保存配置并重新连接", Vec2::new(158.0, 32.0), p)
                             .clicked()
                         {
-                            let sp = self.signal_port_edit.trim().parse::<u16>().unwrap_or(21116);
-                            let rp = self.relay_port_edit.trim().parse::<u16>().unwrap_or(21117);
+                            let hp = self.http_port_edit.trim().parse::<u16>().unwrap_or(21115);
                             let mut st = self.shared.lock().unwrap();
                             st.config.server_host = self.server_host_edit.trim().to_string();
-                            st.config.signal_port = sp;
-                            st.config.relay_port = rp;
+                            st.config.http_port = hp;
                             st.config.p2p_timeout_ms = self.p2p_timeout_edit;
                             let saved = st.config.clone();
                             st.push_toast("服务器配置已保存，正在重连信令...");

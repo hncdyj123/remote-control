@@ -246,6 +246,23 @@ impl RemoteControlApp {
 
         let tray = TrayController::start(format!("远程控制 - 本机识别码: {my_id_fmt}"));
         tray.attach_egui_ctx(cc.egui_ctx.clone());
+        {
+            let shared_for_copy = shared.clone();
+            tray.set_copy_text_provider(move || {
+                let st = shared_for_copy.lock().unwrap();
+                format!(
+                    "识别码：{}\n单次验证码：{}",
+                    AppConfig::format_device_id(&st.config.device_id),
+                    st.config.one_time_code
+                )
+            });
+            let cmd_for_exit = cmd_tx.clone();
+            tray.set_exit_callback(move || {
+                let _ = cmd_for_exit.send(UiCommand::DisconnectViewer);
+                let _ = cmd_for_exit.send(UiCommand::DisconnectIncoming);
+                crate::service_win::notify_user_intentional_exit();
+            });
+        }
 
         Self {
             shared,
@@ -368,13 +385,17 @@ impl RemoteControlApp {
             match ev {
                 TrayEvent::ShowMainWindow => self.restore_from_tray(ctx),
                 TrayEvent::CopyDeviceId => {
-                    let fmt_id = {
+                    let clip_txt = {
                         let mut st = self.shared.lock().unwrap();
-                        let id = AppConfig::format_device_id(&st.config.device_id);
-                        st.push_toast("已复制本机识别码到剪贴板");
-                        id
+                        let txt = format!(
+                            "识别码：{}\n单次验证码：{}",
+                            AppConfig::format_device_id(&st.config.device_id),
+                            st.config.one_time_code
+                        );
+                        st.push_toast("已复制识别码和单次验证码");
+                        txt
                     };
-                    ctx.copy_text(fmt_id);
+                    let _ = crate::clipboard_win::write_clipboard_text(&clip_txt);
                 }
                 TrayEvent::ExitApplication => {
                     self.restore_from_tray(ctx);

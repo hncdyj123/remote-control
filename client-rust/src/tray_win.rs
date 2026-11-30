@@ -199,6 +199,8 @@ mod imp {
     struct TraySharedState {
         pending_events: Mutex<Vec<TrayEvent>>,
         repaint_ctx: Mutex<Option<egui::Context>>,
+        copy_text_provider: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
+        exit_callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
         main_hwnd: AtomicIsize,
         tray_hwnd: AtomicIsize,
         shutting_down: AtomicBool,
@@ -388,7 +390,7 @@ mod imp {
                         let hmenu = CreatePopupMenu();
                         if !hmenu.is_null() {
                             let show_txt = to_wide_null("显示主界面");
-                            let copy_txt = to_wide_null("复制本机识别码");
+                            let copy_txt = to_wide_null("复制识别码和验证码");
                             let exit_txt = to_wide_null("退出程序");
                             let _ = AppendMenuW(hmenu, MF_STRING, MENU_ID_SHOW, show_txt.as_ptr());
                             let _ =
@@ -408,6 +410,7 @@ mod imp {
                                 hwnd,
                                 std::ptr::null(),
                             );
+                            let _ = PostMessageW(hwnd, 0, 0, 0);
                             let _ = DestroyMenu(hmenu);
                         }
                     }
@@ -423,8 +426,38 @@ mod imp {
                 let cmd_id = wparam & 0xFFFF;
                 match cmd_id {
                     MENU_ID_SHOW => emit_tray_event(TrayEvent::ShowMainWindow),
-                    MENU_ID_COPY_ID => emit_tray_event(TrayEvent::CopyDeviceId),
-                    MENU_ID_EXIT => emit_tray_event(TrayEvent::ExitApplication),
+                    MENU_ID_COPY_ID => {
+                        // Execute clipboard write directly on the tray thread so it works even
+                        // when the main GUI window is hidden in the system tray (SW_HIDE).
+                        if let Some(st) = GLOBAL_TRAY_STATE.get() {
+                            if let Ok(guard) = st.copy_text_provider.lock() {
+                                if let Some(provider) = guard.as_ref() {
+                                    let text = provider();
+                                    if !text.is_empty() {
+                                        let _ = crate::clipboard_win::write_clipboard_text(&text);
+                                    }
+                                }
+                            }
+                        }
+                        emit_tray_event(TrayEvent::CopyDeviceId);
+                    }
+                    MENU_ID_EXIT => {
+                        // Remove tray icon immediately and trigger intentional exit so it works
+                        // reliably even when the main GUI window is hidden (SW_HIDE).
+                        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        emit_tray_event(TrayEvent::ExitApplication);
+                        std::thread::spawn(|| {
+                            if let Some(st) = GLOBAL_TRAY_STATE.get() {
+                                if let Ok(guard) = st.exit_callback.lock() {
+                                    if let Some(cb) = guard.as_ref() {
+                                        cb();
+                                    }
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            std::process::exit(0);
+                        });
+                    }
                     _ => {}
                 }
                 0
@@ -473,6 +506,8 @@ mod imp {
                     Arc::new(TraySharedState {
                         pending_events: Mutex::new(Vec::new()),
                         repaint_ctx: Mutex::new(None),
+                        copy_text_provider: Mutex::new(None),
+                        exit_callback: Mutex::new(None),
                         main_hwnd: AtomicIsize::new(0),
                         tray_hwnd: AtomicIsize::new(0),
                         shutting_down: AtomicBool::new(false),
@@ -574,6 +609,24 @@ mod imp {
             }
         }
 
+        pub fn set_copy_text_provider<F>(&self, provider: F)
+        where
+            F: Fn() -> String + Send + Sync + 'static,
+        {
+            if let Ok(mut g) = self.state.copy_text_provider.lock() {
+                *g = Some(Box::new(provider));
+            }
+        }
+
+        pub fn set_exit_callback<F>(&self, cb: F)
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            if let Ok(mut g) = self.state.exit_callback.lock() {
+                *g = Some(Box::new(cb));
+            }
+        }
+
         pub fn set_main_hwnd(&self, hwnd: isize) {
             if hwnd != 0 {
                 self.state.main_hwnd.store(hwnd, Ordering::Relaxed);
@@ -638,6 +691,16 @@ mod imp {
             Self
         }
         pub fn attach_egui_ctx(&self, _ctx: egui::Context) {}
+        pub fn set_copy_text_provider<F>(&self, _provider: F)
+        where
+            F: Fn() -> String + Send + Sync + 'static,
+        {
+        }
+        pub fn set_exit_callback<F>(&self, _cb: F)
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+        }
         pub fn set_main_hwnd(&self, _hwnd: isize) {}
         pub fn main_hwnd(&self) -> isize {
             0

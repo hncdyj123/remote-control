@@ -728,8 +728,8 @@ impl RemoteControlApp {
                 let avail = ui.available_size();
                 let form_w = (avail.x - 96.0).clamp(300.0, 380.0);
                 let side_pad = ((avail.x - form_w) * 0.5).max(24.0);
-                let content_est_h = if auth_error.is_some() { 388.0 } else { 362.0 };
-                let top_pad = ((avail.y - content_est_h) * 0.5).max(32.0);
+                let content_est_h = if auth_error.is_some() { 456.0 } else { 432.0 };
+                let top_pad = ((avail.y - content_est_h) * 0.5).max(20.0);
 
                 ui.add_space(top_pad);
                 ui.horizontal(|ui| {
@@ -739,68 +739,78 @@ impl RemoteControlApp {
 
                         ui.label(
                             RichText::new("账号登录")
-                                .size(22.0)
+                                .size(21.0)
                                 .strong()
                                 .color(p.text_primary),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new("请使用管理员分配的用户名与密码登录服务器")
-                                .size(12.5)
+                            RichText::new("请填写服务器连接信息并使用管理员分配的账号登录")
+                                .size(12.0)
                                 .color(p.text_muted),
                         );
-                        ui.add_space(24.0);
+                        ui.add_space(16.0);
 
                         ui.label(
-                            RichText::new("服务器地址与端口")
-                                .size(12.5)
+                            RichText::new("服务器地址")
+                                .size(12.0)
                                 .color(p.text_secondary),
                         );
-                        ui.add_space(5.0);
-                        ui.horizontal(|ui| {
-                            let port_w = 72.0;
-                            let host_w = (form_w - port_w * 2.0 - 16.0).max(120.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.server_host_edit)
-                                    .hint_text("服务器 IP / 域名")
-                                    .desired_width(host_w)
-                                    .margin(Margin::symmetric(10.0, 7.0)),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.http_port_edit)
-                                    .hint_text("21115")
-                                    .desired_width(port_w)
-                                    .margin(Margin::symmetric(8.0, 7.0)),
-                            )
-                            .on_hover_text("HTTP 登录端口 (默认 21115)");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.signal_port_edit)
-                                    .hint_text("21116")
-                                    .desired_width(port_w)
-                                    .margin(Margin::symmetric(8.0, 7.0)),
-                            )
-                            .on_hover_text("信令端口 (默认 21116)");
-                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.server_host_edit)
+                                .hint_text("请输入服务器 IP 或域名")
+                                .desired_width(form_w)
+                                .margin(Margin::symmetric(10.0, 6.5)),
+                        );
 
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("用户名").size(12.5).color(p.text_secondary));
-                        ui.add_space(5.0);
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("登录认证端口（HTTP，默认 21115）")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.http_port_edit)
+                                .hint_text("21115")
+                                .desired_width(form_w)
+                                .margin(Margin::symmetric(10.0, 6.5)),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("信令通信端口（TCP/UDP，默认 21116）")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.signal_port_edit)
+                                .hint_text("21116")
+                                .desired_width(form_w)
+                                .margin(Margin::symmetric(10.0, 6.5)),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("用户名").size(12.0).color(p.text_secondary));
+                        ui.add_space(4.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.login_user_edit)
                                 .hint_text("请输入用户名")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 8.0)),
+                                .margin(Margin::symmetric(10.0, 6.5)),
                         );
 
-                        ui.add_space(14.0);
-                        ui.label(RichText::new("密码").size(12.5).color(p.text_secondary));
-                        ui.add_space(5.0);
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("密码").size(12.0).color(p.text_secondary));
+                        ui.add_space(4.0);
                         let pwd_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.login_pass_edit)
                                 .password(true)
                                 .hint_text("请输入密码")
                                 .desired_width(form_w)
-                                .margin(Margin::symmetric(10.0, 8.0)),
+                                .margin(Margin::symmetric(10.0, 6.5)),
                         );
 
                         let mut submit = false;
@@ -809,11 +819,11 @@ impl RemoteControlApp {
                         }
 
                         if let Some(err) = auth_error {
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             ui.label(RichText::new(err).size(12.0).color(p.danger));
                         }
 
-                        ui.add_space(24.0);
+                        ui.add_space(18.0);
 
                         // 居中登录按钮 + 按钮内“登录”二字像素级水平垂直居中
                         let btn_w = 220.0_f32.min(form_w);

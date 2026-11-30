@@ -2,6 +2,7 @@ use chrono::Local;
 use egui::ColorImage;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::clipboard_win::{clipboard_stage_dir, ClipboardPayload, ClipboardWatcher};
 use crate::config::{AppConfig, ControlRecord, ImageQualityPreset, StorageManager};
 use crate::crypto::{build_auth_proof, verify_incoming_auth, KeyExchangePair, SessionCipher};
 use crate::desktop_win::{
@@ -17,10 +19,15 @@ use crate::desktop_win::{
     apply_text_input, now_ms, poll_local_user_activity, screen_dimensions, trigger_ctrl_alt_del,
     CapturedFrame, FrameCapturePipeline,
 };
+use crate::file_transfer::{
+    list_directory, resolve_virtual_path, IncomingFileStream, OutgoingFileStream,
+    SessionFileEngine, TransferDirection, TransferProgressItem, TransferStatus,
+    CLIPBOARD_AUTO_PULL_MAX_BYTES,
+};
 use crate::protocol::{
-    session_tag_u32, PeerMessage, RelayHandshakePacket, SignalMessage, UdpProbePacket,
-    MAX_RELAY_FRAME_LEN, MAX_SIGNAL_FRAME_LEN, UDP_CHUNK_PAYLOAD_MAX, UDP_MAGIC,
-    UDP_PKT_DATA_CHUNK, UDP_PKT_PUNCH_PING, UDP_PKT_PUNCH_PONG,
+    session_tag_u32, ClipboardFileMeta, PeerMessage, RelayHandshakePacket, RemoteFileEntry,
+    SignalMessage, UdpProbePacket, MAX_RELAY_FRAME_LEN, MAX_SIGNAL_FRAME_LEN,
+    UDP_CHUNK_PAYLOAD_MAX, UDP_MAGIC, UDP_PKT_DATA_CHUNK, UDP_PKT_PUNCH_PING, UDP_PKT_PUNCH_PONG,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +47,35 @@ impl LinkMode {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FileManagerUiState {
+    pub open: bool,
+    pub remote_path: String,
+    pub remote_entries: Vec<RemoteFileEntry>,
+    pub remote_loading: bool,
+    pub remote_error: Option<String>,
+    pub transfers: Vec<TransferProgressItem>,
+    pub clipboard_sync_enabled: bool,
+    pub pending_remote_clip_files: Option<(u32, Vec<ClipboardFileMeta>)>,
+    pub clip_status_hint: Option<String>,
+}
+
+impl Default for FileManagerUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            remote_path: String::new(),
+            remote_entries: Vec::new(),
+            remote_loading: false,
+            remote_error: None,
+            transfers: Vec::new(),
+            clipboard_sync_enabled: true,
+            pending_remote_clip_files: None,
+            clip_status_hint: None,
+        }
+    }
+}
+
 pub struct ViewerSessionView {
     pub peer_id: String,
     pub peer_name: String,
@@ -51,9 +87,11 @@ pub struct ViewerSessionView {
     pub peer_local_owner_busy: bool,
     pub latest_frame: Option<(u32, ColorImage)>,
     pub status_text: String,
+    pub file_manager: FileManagerUiState,
 }
 
 pub struct IncomingSessionView {
+    pub controller_id: String,
     pub controller_name: String,
     pub auth_type_label: String,
     pub link_mode: LinkMode,
@@ -87,6 +125,7 @@ impl SharedAppState {
         if let Some(ctx) = &self.repaint_ctx {
             ctx.request_repaint();
             ctx.request_repaint_of(egui::ViewportId::from_hash_of("rc_incoming_floating_bar"));
+            ctx.request_repaint_of(egui::ViewportId::from_hash_of("rc_file_manager_window"));
         }
     }
 }
@@ -100,8 +139,46 @@ pub enum UiCommand {
         raw_code: String,
     },
     SendViewerMsg(PeerMessage),
+    FileListRemote {
+        path: String,
+    },
+    FileDownload {
+        remote_path: String,
+        local_dir: PathBuf,
+    },
+    FileUpload {
+        local_path: PathBuf,
+        remote_dir: String,
+    },
+    FileCancel {
+        transfer_id: u32,
+    },
+    ClipboardPullPendingFiles,
     DisconnectViewer,
     DisconnectIncoming,
+}
+
+#[derive(Debug)]
+enum SessionFileCommand {
+    ListRemote {
+        path: String,
+    },
+    Download {
+        remote_path: String,
+        local_dir: PathBuf,
+        is_clipboard_stage: bool,
+        batch_seq: Option<u32>,
+    },
+    Upload {
+        local_path: PathBuf,
+        remote_dir: String,
+        is_clipboard_stage: bool,
+        batch_seq: Option<u32>,
+    },
+    Cancel {
+        transfer_id: u32,
+    },
+    PullPendingClipboardFiles,
 }
 
 pub fn spawn_network_engine(
@@ -232,6 +309,7 @@ struct ActiveSessionHandle {
     stop_tx: watch::Sender<bool>,
     switch_relay_tx: mpsc::UnboundedSender<()>,
     outbound_tx: mpsc::UnboundedSender<PeerMessage>,
+    file_cmd_tx: mpsc::UnboundedSender<SessionFileCommand>,
 }
 
 /// Shared UDP multiplexer (IPv4 + optional IPv6) so NAT probe AND P2P hole-punching
@@ -499,6 +577,20 @@ async fn run_engine_loop(
                                     st.push_toast("不能在同一实例内远控本机自身识别码（可指定 --data-dir 启动第二实例测试）");
                                     continue;
                                 }
+                                // Prevent circular mutual control (A -> B -> A) which causes infinite popups & input recursion!
+                                if st.incoming.as_ref().map(|i| i.controller_id.as_str())
+                                    == Some(norm_target.as_str())
+                                {
+                                    st.push_toast("对方正在控制本机，禁止双向互控（避免循环弹窗）");
+                                    continue;
+                                }
+                                if pending_ctrl.is_some()
+                                    || st.viewer.as_ref().map(|v| v.peer_id.as_str())
+                                        == Some(norm_target.as_str())
+                                {
+                                    st.push_toast("正在连接或已连接该设备，请勿重复发起");
+                                    continue;
+                                }
                                 if raw_code.trim().is_empty() {
                                     st.push_toast("请输入伙伴验证码");
                                     continue;
@@ -539,6 +631,49 @@ async fn run_engine_loop(
                         UiCommand::SendViewerMsg(pmsg) => {
                             if let Some(vh) = &viewer_handle {
                                 let _ = vh.outbound_tx.send(pmsg);
+                            }
+                        }
+                        UiCommand::FileListRemote { path } => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh.file_cmd_tx.send(SessionFileCommand::ListRemote { path });
+                            }
+                        }
+                        UiCommand::FileDownload {
+                            remote_path,
+                            local_dir,
+                        } => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh.file_cmd_tx.send(SessionFileCommand::Download {
+                                    remote_path,
+                                    local_dir,
+                                    is_clipboard_stage: false,
+                                    batch_seq: None,
+                                });
+                            }
+                        }
+                        UiCommand::FileUpload {
+                            local_path,
+                            remote_dir,
+                        } => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh.file_cmd_tx.send(SessionFileCommand::Upload {
+                                    local_path,
+                                    remote_dir,
+                                    is_clipboard_stage: false,
+                                    batch_seq: None,
+                                });
+                            }
+                        }
+                        UiCommand::FileCancel { transfer_id } => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh.file_cmd_tx.send(SessionFileCommand::Cancel { transfer_id });
+                            }
+                        }
+                        UiCommand::ClipboardPullPendingFiles => {
+                            if let Some(vh) = &viewer_handle {
+                                let _ = vh
+                                    .file_cmd_tx
+                                    .send(SessionFileCommand::PullPendingClipboardFiles);
                             }
                         }
                         UiCommand::DisconnectViewer => {
@@ -627,10 +762,32 @@ async fn run_engine_loop(
                             controller_public_key,
                             ..
                         } => {
-                            let (cfg_snapshot, already_busy) = {
+                            let (cfg_snapshot, already_busy, mutual_conflict) = {
                                 let st = shared.lock().unwrap();
-                                (st.config.clone(), st.incoming.is_some())
+                                let mutual = st.viewer.as_ref().map(|v| v.peer_id.as_str())
+                                    == Some(from_device_id.as_str())
+                                    || pending_ctrl.as_ref().map(|p| p.target_id.as_str())
+                                        == Some(from_device_id.as_str());
+                                (st.config.clone(), st.incoming.is_some(), mutual)
                             };
+
+                            if mutual_conflict {
+                                let _ = sig_out_tx.send(SignalMessage::ConnectResp {
+                                    session_id,
+                                    accepted: false,
+                                    reason: "本机正在控制您的设备，禁止双向互控".to_string(),
+                                    auth_type: String::new(),
+                                    controlled_device_id: cfg_snapshot.device_id,
+                                    controlled_device_name: cfg_snapshot.device_name,
+                                    controlled_public_key: String::new(),
+                                    controlled_candidates: Vec::new(),
+                                    screen_width: 0,
+                                    screen_height: 0,
+                                    relay_port: None,
+                                    relay_token: None,
+                                });
+                                continue;
+                            }
 
                             if already_busy {
                                 let _ = sig_out_tx.send(SignalMessage::ConnectResp {
@@ -1029,6 +1186,7 @@ fn spawn_controller_session(
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (switch_relay_tx, _switch_relay_rx) = mpsc::unbounded_channel();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<PeerMessage>();
+    let (file_cmd_tx, mut file_cmd_rx) = mpsc::unbounded_channel::<SessionFileCommand>();
     let sess_clone = session_id.clone();
 
     tokio::spawn(async move {
@@ -1056,6 +1214,7 @@ fn spawn_controller_session(
                 } else {
                     "正在并发执行 UDP P2P 打洞...".to_string()
                 },
+                file_manager: FileManagerUiState::default(),
             });
             st.request_repaint();
             (
@@ -1179,6 +1338,7 @@ fn spawn_controller_session(
                 transport,
                 cipher,
                 &mut outbound_rx,
+                &mut file_cmd_rx,
                 &mut stop_rx,
                 &shared,
             )
@@ -1228,23 +1388,355 @@ fn spawn_controller_session(
         stop_tx,
         switch_relay_tx,
         outbound_tx,
+        file_cmd_tx,
     }
 }
 
+fn upsert_transfer_ui(shared: &Arc<Mutex<SharedAppState>>, item: TransferProgressItem) {
+    let mut st = shared.lock().unwrap();
+    if let Some(v) = &mut st.viewer {
+        if let Some(existing) = v
+            .file_manager
+            .transfers
+            .iter_mut()
+            .find(|t| t.transfer_id == item.transfer_id)
+        {
+            *existing = item;
+        } else {
+            v.file_manager.transfers.insert(0, item);
+            if v.file_manager.transfers.len() > 60 {
+                v.file_manager.transfers.truncate(60);
+            }
+        }
+    }
+    st.request_repaint();
+}
+
+fn mark_transfer_terminal(
+    shared: &Arc<Mutex<SharedAppState>>,
+    transfer_id: u32,
+    status: TransferStatus,
+    message: String,
+    final_bytes: Option<u64>,
+) {
+    let mut st = shared.lock().unwrap();
+    if let Some(v) = &mut st.viewer {
+        if let Some(existing) = v
+            .file_manager
+            .transfers
+            .iter_mut()
+            .find(|t| t.transfer_id == transfer_id)
+        {
+            existing.status = status;
+            existing.message = message;
+            if let Some(b) = final_bytes {
+                existing.transferred_bytes = b;
+            }
+        }
+    }
+    st.request_repaint();
+}
+
+async fn send_peer_msg_p2p(
+    udp_sock: &UdpSocket,
+    peer_addr: SocketAddr,
+    session_tag: u32,
+    udp_seq: &mut u32,
+    cipher: &SessionCipher,
+    direction_dir: u8,
+    msg: &PeerMessage,
+) {
+    if let Ok(plain) = msg.encode_wire() {
+        if let Ok(enc) = cipher.encrypt(direction_dir, &plain) {
+            send_udp_fragmented(udp_sock, peer_addr, session_tag, udp_seq, &enc).await;
+        }
+    }
+}
+
+async fn send_peer_msg_relay(
+    r_write: &mut tokio::net::tcp::OwnedWriteHalf,
+    cipher: &SessionCipher,
+    direction_dir: u8,
+    msg: &PeerMessage,
+) -> std::io::Result<()> {
+    if let Ok(plain) = msg.encode_wire() {
+        if let Ok(enc) = cipher.encrypt(direction_dir, &plain) {
+            write_raw_frame(r_write, &enc).await?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_controller_file_cmd(
+    cmd: SessionFileCommand,
+    next_transfer_id: &mut u32,
+    next_req_id: &mut u32,
+    file_engine: &mut SessionFileEngine,
+    shared: &Arc<Mutex<SharedAppState>>,
+) -> Vec<PeerMessage> {
+    let mut out = Vec::new();
+    match cmd {
+        SessionFileCommand::ListRemote { path } => {
+            let req_id = *next_req_id;
+            *next_req_id = next_req_id.wrapping_add(1).max(1);
+            {
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.file_manager.remote_loading = true;
+                    v.file_manager.remote_error = None;
+                }
+                st.request_repaint();
+            }
+            out.push(PeerMessage::FileListReq { req_id, path });
+        }
+        SessionFileCommand::Download {
+            remote_path,
+            local_dir,
+            is_clipboard_stage,
+            batch_seq,
+        } => {
+            let tid = *next_transfer_id;
+            *next_transfer_id = next_transfer_id.wrapping_add(1).max(1);
+            let file_name = std::path::Path::new(&remote_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            file_engine.pending_downloads.insert(
+                tid,
+                (
+                    local_dir.clone(),
+                    remote_path.clone(),
+                    is_clipboard_stage,
+                    batch_seq,
+                ),
+            );
+            upsert_transfer_ui(
+                shared,
+                TransferProgressItem {
+                    transfer_id: tid,
+                    direction: TransferDirection::Download,
+                    file_name,
+                    local_path: local_dir,
+                    remote_path: remote_path.clone(),
+                    total_size: 0,
+                    transferred_bytes: 0,
+                    bytes_per_sec: 0.0,
+                    status: TransferStatus::Pending,
+                    message: "等待被控端响应...".to_string(),
+                    is_clipboard_stage,
+                    clipboard_batch_seq: batch_seq,
+                },
+            );
+            out.push(PeerMessage::FilePullReq {
+                transfer_id: tid,
+                remote_path,
+                resume_offset: 0,
+            });
+        }
+        SessionFileCommand::Upload {
+            local_path,
+            remote_dir,
+            is_clipboard_stage,
+            batch_seq,
+        } => {
+            let meta = match std::fs::metadata(&local_path) {
+                Ok(m) if m.is_file() => m,
+                _ => {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .push_toast(format!("跳过非普通文件: {}", local_path.display()));
+                    return out;
+                }
+            };
+            let tid = *next_transfer_id;
+            *next_transfer_id = next_transfer_id.wrapping_add(1).max(1);
+            let file_name = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file.bin")
+                .to_string();
+            let total_size = meta.len();
+            file_engine.pending_uploads.insert(
+                tid,
+                (
+                    local_path.clone(),
+                    remote_dir.clone(),
+                    is_clipboard_stage,
+                    batch_seq,
+                ),
+            );
+            upsert_transfer_ui(
+                shared,
+                TransferProgressItem {
+                    transfer_id: tid,
+                    direction: TransferDirection::Upload,
+                    file_name: file_name.clone(),
+                    local_path,
+                    remote_path: remote_dir.clone(),
+                    total_size,
+                    transferred_bytes: 0,
+                    bytes_per_sec: 0.0,
+                    status: TransferStatus::Pending,
+                    message: "请求上传...".to_string(),
+                    is_clipboard_stage,
+                    clipboard_batch_seq: batch_seq,
+                },
+            );
+            out.push(PeerMessage::FilePushStart {
+                transfer_id: tid,
+                remote_dir,
+                file_name,
+                total_size,
+                is_clipboard_stage,
+                clipboard_batch_seq: batch_seq,
+            });
+        }
+        SessionFileCommand::Cancel { transfer_id } => {
+            file_engine.cancel_transfer(transfer_id);
+            mark_transfer_terminal(
+                shared,
+                transfer_id,
+                TransferStatus::Cancelled,
+                "已取消".to_string(),
+                None,
+            );
+            out.push(PeerMessage::FileTransferCancel {
+                transfer_id,
+                reason: "用户取消传输".to_string(),
+            });
+        }
+        SessionFileCommand::PullPendingClipboardFiles => {
+            let pending = {
+                let mut st = shared.lock().unwrap();
+                st.viewer
+                    .as_mut()
+                    .and_then(|v| v.file_manager.pending_remote_clip_files.take())
+            };
+            if let Some((batch_seq, files)) = pending {
+                let stage_dir = clipboard_stage_dir(batch_seq);
+                let regular: Vec<ClipboardFileMeta> =
+                    files.into_iter().filter(|f| !f.is_dir).collect();
+                if !regular.is_empty() {
+                    file_engine
+                        .clip_batches
+                        .insert(batch_seq, (regular.len(), Vec::new()));
+                    for f in regular {
+                        out.extend(handle_controller_file_cmd(
+                            SessionFileCommand::Download {
+                                remote_path: f.remote_path,
+                                local_dir: stage_dir.clone(),
+                                is_clipboard_stage: true,
+                                batch_seq: Some(batch_seq),
+                            },
+                            next_transfer_id,
+                            next_req_id,
+                            file_engine,
+                            shared,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn poll_controller_clipboard_sync(
+    clip_watcher: &mut ClipboardWatcher,
+    clip_seq: &mut u32,
+    next_transfer_id: &mut u32,
+    next_req_id: &mut u32,
+    file_engine: &mut SessionFileEngine,
+    shared: &Arc<Mutex<SharedAppState>>,
+) -> Vec<PeerMessage> {
+    let enabled = shared
+        .lock()
+        .unwrap()
+        .viewer
+        .as_ref()
+        .map(|v| v.file_manager.clipboard_sync_enabled)
+        .unwrap_or(false);
+    if !enabled {
+        return Vec::new();
+    }
+    let Some(payload) = clip_watcher.poll_change() else {
+        return Vec::new();
+    };
+    *clip_seq = clip_seq.wrapping_add(1).max(1);
+    let seq = *clip_seq;
+    match payload {
+        ClipboardPayload::Text(text) => vec![PeerMessage::ClipboardText { seq, text }],
+        ClipboardPayload::Files(paths) => {
+            // Auto-stage small/medium local files (<= 20 MB, <= 20 regular files) to Controlled PC
+            // so Ctrl+V in remote Explorer pastes them natively!
+            let mut regular = Vec::new();
+            let mut total_bytes: u64 = 0;
+            for p in paths {
+                if let Ok(m) = std::fs::metadata(&p) {
+                    if m.is_file() {
+                        total_bytes = total_bytes.saturating_add(m.len());
+                        regular.push(p);
+                    } else {
+                        return Vec::new();
+                    }
+                }
+            }
+            if regular.is_empty()
+                || regular.len() > 20
+                || total_bytes > CLIPBOARD_AUTO_PULL_MAX_BYTES
+            {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let remote_stage_tag = format!("~clip:{seq}:{}", regular.len());
+            for local_path in regular {
+                out.extend(handle_controller_file_cmd(
+                    SessionFileCommand::Upload {
+                        local_path,
+                        remote_dir: remote_stage_tag.clone(),
+                        is_clipboard_stage: true,
+                        batch_seq: Some(seq),
+                    },
+                    next_transfer_id,
+                    next_req_id,
+                    file_engine,
+                    shared,
+                ));
+            }
+            out
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_controller_media_loop(
     session_tag: u32,
     init_preset: ImageQualityPreset,
     transport: EstablishedTransport,
     cipher: Arc<SessionCipher>,
     outbound_rx: &mut mpsc::UnboundedReceiver<PeerMessage>,
+    file_cmd_rx: &mut mpsc::UnboundedReceiver<SessionFileCommand>,
     stop_rx: &mut watch::Receiver<bool>,
     shared: &Arc<Mutex<SharedAppState>>,
 ) -> String {
     let mut ping_tick = tokio::time::interval(Duration::from_secs(3));
+    let mut file_tick = tokio::time::interval(Duration::from_millis(28));
+    file_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clip_tick = tokio::time::interval(Duration::from_millis(450));
+    clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut fps_counter: u32 = 0;
     let mut fps_window = Instant::now();
     let mut udp_seq: u32 = 1;
     let mut canvas = ControllerCanvas::default();
+    let mut file_engine = SessionFileEngine::default();
+    let mut clip_watcher = ClipboardWatcher::new();
+    let mut clip_seq: u32 = 1;
+    let mut next_transfer_id: u32 = 1;
+    let mut next_req_id: u32 = 1;
+    let mut last_ui_progress_push = Instant::now();
 
     let init_msg = PeerMessage::SetQuality {
         preset: init_preset,
@@ -1256,14 +1748,7 @@ async fn run_controller_media_loop(
             udp_sock,
             mut udp_rx,
         } => {
-            if let Ok(plain) = serde_json::to_vec(&init_msg) {
-                if let Ok(enc) = cipher.encrypt(1, &plain) {
-                    for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
-                        let _ = udp_sock.send_to(&pkt, peer_addr).await;
-                    }
-                    udp_seq = udp_seq.wrapping_add(1);
-                }
-            }
+            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, &init_msg).await;
             let mut assembler = UdpChunkAssembler::new();
             let mut last_recv = Instant::now();
 
@@ -1275,25 +1760,50 @@ async fn run_controller_media_loop(
                             return "P2P 连接超时断开".to_string();
                         }
                         let ping = PeerMessage::Ping { sent_ms: now_ms() };
-                        if let Ok(plain) = serde_json::to_vec(&ping) {
-                            if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
-                                    let _ = udp_sock.send_to(&pkt, peer_addr).await;
-                                }
-                                udp_seq = udp_seq.wrapping_add(1);
+                        send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, &ping).await;
+                    }
+                    _ = file_tick.tick() => {
+                        let msgs = file_engine.pump_outgoing(true);
+                        for m in &msgs {
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, m).await;
+                        }
+                        if (!file_engine.outgoing.is_empty() || !file_engine.incoming.is_empty())
+                            && last_ui_progress_push.elapsed() >= Duration::from_millis(200)
+                        {
+                            last_ui_progress_push = Instant::now();
+                            for snap in file_engine.active_snapshots() {
+                                upsert_transfer_ui(shared, snap);
                             }
+                        }
+                    }
+                    _ = clip_tick.tick() => {
+                        let cmsgs = poll_controller_clipboard_sync(
+                            &mut clip_watcher,
+                            &mut clip_seq,
+                            &mut next_transfer_id,
+                            &mut next_req_id,
+                            &mut file_engine,
+                            shared,
+                        );
+                        for m in &cmsgs {
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, m).await;
+                        }
+                    }
+                    Some(fcmd) = file_cmd_rx.recv() => {
+                        let fmsgs = handle_controller_file_cmd(
+                            fcmd,
+                            &mut next_transfer_id,
+                            &mut next_req_id,
+                            &mut file_engine,
+                            shared,
+                        );
+                        for m in &fmsgs {
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, m).await;
                         }
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
-                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
-                            if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                for pkt in fragment_udp_payload(session_tag, udp_seq, &enc) {
-                                    let _ = udp_sock.send_to(&pkt, peer_addr).await;
-                                }
-                                udp_seq = udp_seq.wrapping_add(1);
-                            }
-                        }
+                        send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, &out_msg).await;
                         if is_close {
                             return "主控端主动断开".to_string();
                         }
@@ -1312,18 +1822,16 @@ async fn run_controller_media_loop(
                                 &mut fps_counter,
                                 &mut fps_window,
                                 &mut canvas,
+                                &mut file_engine,
+                                &mut clip_watcher,
+                                &mut next_transfer_id,
+                                &mut next_req_id,
                                 shared,
                             ) {
                                 ControllerAction::None => {}
-                                ControllerAction::SendAck(seq) => {
-                                    let ack = PeerMessage::FrameAck { seq };
-                                    if let Ok(plain) = ack.encode_wire() {
-                                        if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                            for p in fragment_udp_payload(session_tag, udp_seq, &enc) {
-                                                let _ = udp_sock.send_to(&p, peer_addr).await;
-                                            }
-                                            udp_seq = udp_seq.wrapping_add(1);
-                                        }
+                                ControllerAction::SendMessages(replies) => {
+                                    for r in &replies {
+                                        send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, r).await;
                                     }
                                 }
                                 ControllerAction::Closed(reason) => return reason,
@@ -1335,7 +1843,7 @@ async fn run_controller_media_loop(
         }
         EstablishedTransport::Relay { stream } => {
             let (mut r_read, mut r_write) = stream.into_split();
-            let (relay_in_tx, mut relay_in_rx) = mpsc::channel::<Vec<u8>>(32);
+            let (relay_in_tx, mut relay_in_rx) = mpsc::channel::<Vec<u8>>(64);
             let relay_reader_task = tokio::spawn(async move {
                 while let Ok(frame) = read_raw_frame(&mut r_read, MAX_RELAY_FRAME_LEN).await {
                     if relay_in_tx.send(frame).await.is_err() {
@@ -1344,31 +1852,60 @@ async fn run_controller_media_loop(
                 }
             });
 
-            if let Ok(plain) = serde_json::to_vec(&init_msg) {
-                if let Ok(enc) = cipher.encrypt(1, &plain) {
-                    let _ = write_raw_frame(&mut r_write, &enc).await;
-                }
-            }
+            let _ = send_peer_msg_relay(&mut r_write, &cipher, 1, &init_msg).await;
             let exit_reason = loop {
                 tokio::select! {
                     _ = stop_rx.changed() => break "正常结束远控".to_string(),
                     _ = ping_tick.tick() => {
                         let ping = PeerMessage::Ping { sent_ms: now_ms() };
-                        if let Ok(plain) = serde_json::to_vec(&ping) {
-                            if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                if write_raw_frame(&mut r_write, &enc).await.is_err() {
-                                    break "中继连接已关闭".to_string();
-                                }
+                        if send_peer_msg_relay(&mut r_write, &cipher, 1, &ping).await.is_err() {
+                            break "中继连接已关闭".to_string();
+                        }
+                    }
+                    _ = file_tick.tick() => {
+                        let msgs = file_engine.pump_outgoing(false);
+                        for m in &msgs {
+                            if send_peer_msg_relay(&mut r_write, &cipher, 1, m).await.is_err() {
+                                break;
                             }
+                        }
+                        if (!file_engine.outgoing.is_empty() || !file_engine.incoming.is_empty())
+                            && last_ui_progress_push.elapsed() >= Duration::from_millis(200)
+                        {
+                            last_ui_progress_push = Instant::now();
+                            for snap in file_engine.active_snapshots() {
+                                upsert_transfer_ui(shared, snap);
+                            }
+                        }
+                    }
+                    _ = clip_tick.tick() => {
+                        let cmsgs = poll_controller_clipboard_sync(
+                            &mut clip_watcher,
+                            &mut clip_seq,
+                            &mut next_transfer_id,
+                            &mut next_req_id,
+                            &mut file_engine,
+                            shared,
+                        );
+                        for m in &cmsgs {
+                            let _ = send_peer_msg_relay(&mut r_write, &cipher, 1, m).await;
+                        }
+                    }
+                    Some(fcmd) = file_cmd_rx.recv() => {
+                        let fmsgs = handle_controller_file_cmd(
+                            fcmd,
+                            &mut next_transfer_id,
+                            &mut next_req_id,
+                            &mut file_engine,
+                            shared,
+                        );
+                        for m in &fmsgs {
+                            let _ = send_peer_msg_relay(&mut r_write, &cipher, 1, m).await;
                         }
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
-                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
-                            if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                let _ = write_raw_frame(&mut r_write, &enc).await;
-                            }
-                        }
+                        let _ = send_peer_msg_relay(&mut r_write, &cipher, 1, &out_msg).await;
                         if is_close {
                             break "主控端主动断开".to_string();
                         }
@@ -1383,17 +1920,23 @@ async fn run_controller_media_loop(
                             &mut fps_counter,
                             &mut fps_window,
                             &mut canvas,
+                            &mut file_engine,
+                            &mut clip_watcher,
+                            &mut next_transfer_id,
+                            &mut next_req_id,
                             shared,
                         ) {
                             ControllerAction::None => {}
-                            ControllerAction::SendAck(seq) => {
-                                let ack = PeerMessage::FrameAck { seq };
-                                if let Ok(plain) = ack.encode_wire() {
-                                    if let Ok(enc) = cipher.encrypt(1, &plain) {
-                                        if write_raw_frame(&mut r_write, &enc).await.is_err() {
-                                            break "中继连接已关闭".to_string();
-                                        }
+                            ControllerAction::SendMessages(replies) => {
+                                let mut broken = false;
+                                for r in &replies {
+                                    if send_peer_msg_relay(&mut r_write, &cipher, 1, r).await.is_err() {
+                                        broken = true;
+                                        break;
                                     }
+                                }
+                                if broken {
+                                    break "中继连接已关闭".to_string();
                                 }
                             }
                             ControllerAction::Closed(reason) => break reason,
@@ -1416,16 +1959,21 @@ struct ControllerCanvas {
 
 enum ControllerAction {
     None,
-    SendAck(u32),
+    SendMessages(Vec<PeerMessage>),
     Closed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_controller_incoming_packet(
     enc_full: &[u8],
     cipher: &SessionCipher,
     fps_counter: &mut u32,
     fps_window: &mut Instant,
     canvas: &mut ControllerCanvas,
+    file_engine: &mut SessionFileEngine,
+    clip_watcher: &mut ClipboardWatcher,
+    next_transfer_id: &mut u32,
+    next_req_id: &mut u32,
     shared: &Arc<Mutex<SharedAppState>>,
 ) -> ControllerAction {
     let Ok(plain) = cipher.decrypt(enc_full) else {
@@ -1480,7 +2028,7 @@ fn handle_controller_incoming_packet(
                 }
                 st.request_repaint();
             }
-            return ControllerAction::SendAck(seq);
+            return ControllerAction::SendMessages(vec![PeerMessage::FrameAck { seq }]);
         }
         PeerMessage::VideoTiles {
             seq,
@@ -1545,7 +2093,7 @@ fn handle_controller_incoming_packet(
                 }
                 st.request_repaint();
             }
-            return ControllerAction::SendAck(seq);
+            return ControllerAction::SendMessages(vec![PeerMessage::FrameAck { seq }]);
         }
         PeerMessage::LocalOwnerActive { active } => {
             let mut st = shared.lock().unwrap();
@@ -1553,6 +2101,292 @@ fn handle_controller_incoming_packet(
                 v.peer_local_owner_busy = active;
             }
             st.request_repaint();
+        }
+        // ---- Plan A: File Transfer messages received by Controller ----
+        PeerMessage::FileListResp {
+            path,
+            entries,
+            error,
+            ..
+        } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.file_manager.remote_loading = false;
+                if error.is_none() {
+                    v.file_manager.remote_path = path;
+                    v.file_manager.remote_entries = entries;
+                }
+                v.file_manager.remote_error = error;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::FileTransferReady {
+            transfer_id,
+            file_name,
+            total_size,
+            resume_offset,
+            error,
+        } => {
+            if let Some(err_msg) = error {
+                file_engine.cancel_transfer(transfer_id);
+                mark_transfer_terminal(shared, transfer_id, TransferStatus::Failed, err_msg, None);
+                return ControllerAction::None;
+            }
+            if let Some((local_dir, remote_path, is_clip, batch_seq)) =
+                file_engine.pending_downloads.remove(&transfer_id)
+            {
+                match IncomingFileStream::create(
+                    transfer_id,
+                    TransferDirection::Download,
+                    &local_dir,
+                    &file_name,
+                    remote_path,
+                    total_size,
+                    is_clip,
+                    batch_seq,
+                ) {
+                    Ok(stream) => {
+                        upsert_transfer_ui(shared, stream.progress_snapshot());
+                        file_engine.incoming.insert(transfer_id, stream);
+                    }
+                    Err(e) => {
+                        mark_transfer_terminal(
+                            shared,
+                            transfer_id,
+                            TransferStatus::Failed,
+                            e.clone(),
+                            None,
+                        );
+                        return ControllerAction::SendMessages(vec![
+                            PeerMessage::FileTransferCancel {
+                                transfer_id,
+                                reason: e,
+                            },
+                        ]);
+                    }
+                }
+            } else if let Some((local_path, remote_dir, is_clip, batch_seq)) =
+                file_engine.pending_uploads.remove(&transfer_id)
+            {
+                match OutgoingFileStream::open(
+                    transfer_id,
+                    TransferDirection::Upload,
+                    local_path,
+                    remote_dir,
+                    resume_offset,
+                    is_clip,
+                    batch_seq,
+                ) {
+                    Ok(stream) => {
+                        upsert_transfer_ui(shared, stream.progress_snapshot());
+                        file_engine.outgoing.insert(transfer_id, stream);
+                    }
+                    Err(e) => {
+                        mark_transfer_terminal(
+                            shared,
+                            transfer_id,
+                            TransferStatus::Failed,
+                            e.clone(),
+                            None,
+                        );
+                        return ControllerAction::SendMessages(vec![
+                            PeerMessage::FileTransferCancel {
+                                transfer_id,
+                                reason: e,
+                            },
+                        ]);
+                    }
+                }
+            }
+        }
+        PeerMessage::FileChunk {
+            transfer_id,
+            offset,
+            data,
+        } => {
+            if let Some(inc) = file_engine.incoming.get_mut(&transfer_id) {
+                if let Some(ack) = inc.on_chunk(offset, &data) {
+                    return ControllerAction::SendMessages(vec![ack]);
+                }
+            }
+        }
+        PeerMessage::FileChunkAck {
+            transfer_id,
+            next_offset,
+        } => {
+            if let Some(out_s) = file_engine.outgoing.get_mut(&transfer_id) {
+                out_s.on_ack(next_offset);
+            }
+        }
+        PeerMessage::FileTransferDone {
+            transfer_id,
+            sha256,
+            total_size,
+        } => {
+            if let Some(inc) = file_engine.incoming.remove(&transfer_id) {
+                let is_clip = inc.is_clipboard_stage;
+                let batch_seq = inc.clipboard_batch_seq;
+                match inc.finalize(&sha256) {
+                    Ok(saved_path) => {
+                        mark_transfer_terminal(
+                            shared,
+                            transfer_id,
+                            TransferStatus::Completed,
+                            "已完成 (SHA-256 校验通过)".to_string(),
+                            Some(total_size),
+                        );
+                        if is_clip {
+                            if let Some(bseq) = batch_seq {
+                                if let Some((expected, paths)) =
+                                    file_engine.clip_batches.get_mut(&bseq)
+                                {
+                                    paths.push(saved_path);
+                                    if paths.len() >= *expected {
+                                        let ready_paths = paths.clone();
+                                        file_engine.clip_batches.remove(&bseq);
+                                        if clip_watcher.write_files(&ready_paths) {
+                                            let mut st = shared.lock().unwrap();
+                                            let hint = format!(
+                                                "已同步 {} 个远端文件到本机剪贴板，按 Ctrl+V 粘贴",
+                                                ready_paths.len()
+                                            );
+                                            if let Some(v) = &mut st.viewer {
+                                                v.file_manager.clip_status_hint =
+                                                    Some(hint.clone());
+                                            }
+                                            st.push_toast(hint);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return ControllerAction::SendMessages(vec![
+                            PeerMessage::FileTransferResult {
+                                transfer_id,
+                                ok: true,
+                                message: "OK".to_string(),
+                            },
+                        ]);
+                    }
+                    Err(err_msg) => {
+                        mark_transfer_terminal(
+                            shared,
+                            transfer_id,
+                            TransferStatus::Failed,
+                            err_msg.clone(),
+                            None,
+                        );
+                        return ControllerAction::SendMessages(vec![
+                            PeerMessage::FileTransferResult {
+                                transfer_id,
+                                ok: false,
+                                message: err_msg,
+                            },
+                        ]);
+                    }
+                }
+            }
+        }
+        PeerMessage::FileTransferResult {
+            transfer_id,
+            ok,
+            message,
+        } => {
+            if let Some(out_s) = file_engine.outgoing.remove(&transfer_id) {
+                let total = out_s.total_size;
+                let is_clip = out_s.is_clipboard_stage;
+                mark_transfer_terminal(
+                    shared,
+                    transfer_id,
+                    if ok {
+                        TransferStatus::Completed
+                    } else {
+                        TransferStatus::Failed
+                    },
+                    if ok {
+                        if is_clip {
+                            "已同步到被控端剪贴板".to_string()
+                        } else {
+                            "上传完成 (SHA-256 校验通过)".to_string()
+                        }
+                    } else {
+                        message
+                    },
+                    if ok { Some(total) } else { None },
+                );
+            }
+        }
+        PeerMessage::FileTransferCancel {
+            transfer_id,
+            reason,
+        } => {
+            file_engine.cancel_transfer(transfer_id);
+            mark_transfer_terminal(
+                shared,
+                transfer_id,
+                TransferStatus::Cancelled,
+                reason,
+                None,
+            );
+        }
+        // ---- Plan B: Remote Clipboard Text / Files received by Controller ----
+        PeerMessage::ClipboardText { text, .. } => {
+            let sync_on = shared
+                .lock()
+                .unwrap()
+                .viewer
+                .as_ref()
+                .map(|v| v.file_manager.clipboard_sync_enabled)
+                .unwrap_or(false);
+            if sync_on {
+                let _ = clip_watcher.write_text(&text);
+            }
+        }
+        PeerMessage::ClipboardFiles { seq, files } => {
+            let sync_on = shared
+                .lock()
+                .unwrap()
+                .viewer
+                .as_ref()
+                .map(|v| v.file_manager.clipboard_sync_enabled)
+                .unwrap_or(false);
+            if !sync_on || files.is_empty() {
+                return ControllerAction::None;
+            }
+            let has_dir = files.iter().any(|f| f.is_dir);
+            let total_size: u64 = files.iter().map(|f| f.size).sum();
+            if !has_dir && files.len() <= 20 && total_size <= CLIPBOARD_AUTO_PULL_MAX_BYTES {
+                // Auto-pull small/medium files seamlessly into local clipboard so Ctrl+V works!
+                let stage_dir = clipboard_stage_dir(seq);
+                file_engine
+                    .clip_batches
+                    .insert(seq, (files.len(), Vec::new()));
+                let mut replies = Vec::new();
+                for f in files {
+                    replies.extend(handle_controller_file_cmd(
+                        SessionFileCommand::Download {
+                            remote_path: f.remote_path,
+                            local_dir: stage_dir.clone(),
+                            is_clipboard_stage: true,
+                            batch_seq: Some(seq),
+                        },
+                        next_transfer_id,
+                        next_req_id,
+                        file_engine,
+                        shared,
+                    ));
+                }
+                if !replies.is_empty() {
+                    return ControllerAction::SendMessages(replies);
+                }
+            } else {
+                // Large files (> 20 MB) or folders: show one-click pull banner in viewer toolbar
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    v.file_manager.pending_remote_clip_files = Some((seq, files));
+                }
+                st.request_repaint();
+            }
         }
         PeerMessage::CloseSession { reason } => {
             return ControllerAction::Closed(reason);
@@ -1577,6 +2411,7 @@ fn spawn_controlled_session(
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (switch_relay_tx, mut switch_relay_rx) = mpsc::unbounded_channel();
     let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<PeerMessage>();
+    let (file_cmd_tx, _file_cmd_rx) = mpsc::unbounded_channel::<SessionFileCommand>();
     let sess_clone = pc.session_id.clone();
 
     tokio::spawn(async move {
@@ -1591,6 +2426,7 @@ fn spawn_controlled_session(
         let (my_device_id, p2p_timeout_ms) = {
             let mut st = shared.lock().unwrap();
             st.incoming = Some(IncomingSessionView {
+                controller_id: pc.from_id.clone(),
                 controller_name: if pc.from_name.is_empty() {
                     AppConfig::format_device_id(&pc.from_id)
                 } else {
@@ -1764,6 +2600,7 @@ fn spawn_controlled_session(
         stop_tx,
         switch_relay_tx,
         outbound_tx,
+        file_cmd_tx,
     }
 }
 
@@ -1785,6 +2622,41 @@ async fn send_udp_fragmented(
     }
 }
 
+fn poll_controlled_clipboard_sync(
+    clip_watcher: &mut ClipboardWatcher,
+    clip_seq: &mut u32,
+) -> Option<PeerMessage> {
+    let payload = clip_watcher.poll_change()?;
+    *clip_seq = clip_seq.wrapping_add(1).max(1);
+    let seq = *clip_seq;
+    match payload {
+        ClipboardPayload::Text(text) => Some(PeerMessage::ClipboardText { seq, text }),
+        ClipboardPayload::Files(paths) => {
+            let mut metas = Vec::new();
+            for p in paths {
+                if let Ok(m) = std::fs::metadata(&p) {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    metas.push(ClipboardFileMeta {
+                        name,
+                        remote_path: p.to_string_lossy().to_string(),
+                        size: if m.is_dir() { 0 } else { m.len() },
+                        is_dir: m.is_dir(),
+                    });
+                }
+            }
+            if metas.is_empty() {
+                None
+            } else {
+                Some(PeerMessage::ClipboardFiles { seq, files: metas })
+            }
+        }
+    }
+}
+
 async fn run_controlled_host_loop(
     session_tag: u32,
     transport: EstablishedTransport,
@@ -1802,9 +2674,16 @@ async fn run_controlled_host_loop(
     let mut udp_seq: u32 = 1;
     let mut last_owner_busy = false;
     let mut force_keyframe = true;
+    let mut host_file_engine = SessionFileEngine::default();
+    let mut clip_watcher = ClipboardWatcher::new();
+    let mut clip_seq: u32 = 1;
 
     let mut guard_timer = tokio::time::interval(Duration::from_millis(45));
     guard_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut file_timer = tokio::time::interval(Duration::from_millis(28));
+    file_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clip_timer = tokio::time::interval(Duration::from_millis(450));
+    clip_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     match transport {
         EstablishedTransport::P2p {
@@ -1841,11 +2720,18 @@ async fn run_controlled_host_loop(
                                 st.request_repaint();
                             }
                             let notify = PeerMessage::LocalOwnerActive { active: busy };
-                            if let Ok(plain) = serde_json::to_vec(&notify) {
-                                if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                    send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
-                                }
-                            }
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &notify).await;
+                        }
+                    }
+                    _ = file_timer.tick() => {
+                        let fmsgs = host_file_engine.pump_outgoing(true);
+                        for m in &fmsgs {
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, m).await;
+                        }
+                    }
+                    _ = clip_timer.tick() => {
+                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut clip_watcher, &mut clip_seq) {
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &cmsg).await;
                         }
                     }
                     _ = frame_timer.tick() => {
@@ -1878,22 +2764,14 @@ async fn run_controlled_host_loop(
                                 },
                             };
                             frame_seq = frame_seq.wrapping_add(1);
-                            if let Ok(plain) = vmsg.encode_wire() {
-                                if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                    send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
-                                    last_sent_seq = cur_seq;
-                                    last_frame_sent_at = Instant::now();
-                                }
-                            }
+                            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &vmsg).await;
+                            last_sent_seq = cur_seq;
+                            last_frame_sent_at = Instant::now();
                         }
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
-                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
-                            if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
-                            }
-                        }
+                        send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &out_msg).await;
                         if is_close {
                             return "被控端主动断开".to_string();
                         }
@@ -1915,14 +2793,12 @@ async fn run_controlled_host_loop(
                                 &mut next_fps,
                                 &mut force_keyframe,
                                 &mut last_acked_seq,
+                                &mut host_file_engine,
+                                &mut clip_watcher,
                             ) {
                                 ControlledAction::None => {}
                                 ControlledAction::SendReply(reply) => {
-                                    if let Ok(plain) = serde_json::to_vec(&reply) {
-                                        if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                            send_udp_fragmented(&udp_sock, peer_addr, session_tag, &mut udp_seq, &enc).await;
-                                        }
-                                    }
+                                    send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &reply).await;
                                 }
                                 ControlledAction::Closed(reason) => return reason,
                             }
@@ -1972,11 +2848,20 @@ async fn run_controlled_host_loop(
                                 st.request_repaint();
                             }
                             let notify = PeerMessage::LocalOwnerActive { active: busy };
-                            if let Ok(plain) = serde_json::to_vec(&notify) {
-                                if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                    let _ = write_raw_frame(&mut r_write, &enc).await;
-                                }
+                            let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &notify).await;
+                        }
+                    }
+                    _ = file_timer.tick() => {
+                        let fmsgs = host_file_engine.pump_outgoing(false);
+                        for m in &fmsgs {
+                            if send_peer_msg_relay(&mut r_write, &cipher, 2, m).await.is_err() {
+                                break;
                             }
+                        }
+                    }
+                    _ = clip_timer.tick() => {
+                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut clip_watcher, &mut clip_seq) {
+                            let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &cmsg).await;
                         }
                     }
                     _ = frame_timer.tick() => {
@@ -2005,24 +2890,16 @@ async fn run_controlled_host_loop(
                                 },
                             };
                             frame_seq = frame_seq.wrapping_add(1);
-                            if let Ok(plain) = vmsg.encode_wire() {
-                                if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                    if write_raw_frame(&mut r_write, &enc).await.is_err() {
-                                        break "中继通道已断开".to_string();
-                                    }
-                                    last_sent_seq = cur_seq;
-                                    last_frame_sent_at = Instant::now();
-                                }
+                            if send_peer_msg_relay(&mut r_write, &cipher, 2, &vmsg).await.is_err() {
+                                break "中继通道已断开".to_string();
                             }
+                            last_sent_seq = cur_seq;
+                            last_frame_sent_at = Instant::now();
                         }
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
-                        if let Ok(plain) = serde_json::to_vec(&out_msg) {
-                            if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                let _ = write_raw_frame(&mut r_write, &enc).await;
-                            }
-                        }
+                        let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &out_msg).await;
                         if is_close {
                             break "被控端主动断开".to_string();
                         }
@@ -2039,14 +2916,12 @@ async fn run_controlled_host_loop(
                             &mut relay_fps,
                             &mut force_keyframe,
                             &mut last_acked_seq,
+                            &mut host_file_engine,
+                            &mut clip_watcher,
                         ) {
                             ControlledAction::None => {}
                             ControlledAction::SendReply(reply) => {
-                                if let Ok(plain) = serde_json::to_vec(&reply) {
-                                    if let Ok(enc) = cipher.encrypt(2, &plain) {
-                                        let _ = write_raw_frame(&mut r_write, &enc).await;
-                                    }
-                                }
+                                let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &reply).await;
                             }
                             ControlledAction::Closed(reason) => break reason,
                         }
@@ -2065,6 +2940,7 @@ enum ControlledAction {
     Closed(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_controlled_command(
     enc_full: &[u8],
     cipher: &SessionCipher,
@@ -2073,6 +2949,8 @@ fn process_controlled_command(
     target_fps: &mut u8,
     force_keyframe: &mut bool,
     last_acked_seq: &mut u32,
+    host_file_engine: &mut SessionFileEngine,
+    clip_watcher: &mut ClipboardWatcher,
 ) -> ControlledAction {
     let Ok(plain) = cipher.decrypt(enc_full) else {
         return ControlledAction::None;
@@ -2099,6 +2977,196 @@ fn process_controlled_command(
             ControlledAction::None
         }
         PeerMessage::CloseSession { reason } => ControlledAction::Closed(reason),
+        // ---- Plan A: File Transfer handlers on Controlled PC ----
+        PeerMessage::FileListReq { req_id, path } => match list_directory(&path) {
+            Ok((resolved, entries)) => ControlledAction::SendReply(PeerMessage::FileListResp {
+                req_id,
+                path: resolved,
+                entries,
+                error: None,
+            }),
+            Err(err) => ControlledAction::SendReply(PeerMessage::FileListResp {
+                req_id,
+                path,
+                entries: Vec::new(),
+                error: Some(err),
+            }),
+        },
+        PeerMessage::FilePullReq {
+            transfer_id,
+            remote_path,
+            resume_offset,
+        } => {
+            let local_path = PathBuf::from(&remote_path);
+            match OutgoingFileStream::open(
+                transfer_id,
+                TransferDirection::Download,
+                local_path,
+                remote_path,
+                resume_offset,
+                false,
+                None,
+            ) {
+                Ok(stream) => {
+                    let file_name = stream.file_name.clone();
+                    let total_size = stream.total_size;
+                    host_file_engine.outgoing.insert(transfer_id, stream);
+                    ControlledAction::SendReply(PeerMessage::FileTransferReady {
+                        transfer_id,
+                        file_name,
+                        total_size,
+                        resume_offset,
+                        error: None,
+                    })
+                }
+                Err(err) => ControlledAction::SendReply(PeerMessage::FileTransferReady {
+                    transfer_id,
+                    file_name: String::new(),
+                    total_size: 0,
+                    resume_offset: 0,
+                    error: Some(err),
+                }),
+            }
+        }
+        PeerMessage::FilePushStart {
+            transfer_id,
+            remote_dir,
+            file_name,
+            total_size,
+            is_clipboard_stage,
+            clipboard_batch_seq,
+        } => {
+            let dest_dir = if is_clipboard_stage {
+                let seq = clipboard_batch_seq.unwrap_or(transfer_id);
+                // Parse optional batch expected count from "~clip:<seq>:<count>"
+                if let Some(rest) = remote_dir.strip_prefix("~clip:") {
+                    let mut parts = rest.split(':');
+                    let _ = parts.next();
+                    if let Some(cnt_str) = parts.next() {
+                        if let Ok(expected) = cnt_str.parse::<usize>() {
+                            host_file_engine
+                                .clip_batches
+                                .entry(seq)
+                                .or_insert_with(|| (expected, Vec::new()));
+                        }
+                    }
+                }
+                clipboard_stage_dir(seq)
+            } else {
+                let resolved = resolve_virtual_path(&remote_dir);
+                if resolved.is_empty() {
+                    crate::file_transfer::default_download_dir()
+                } else {
+                    PathBuf::from(resolved)
+                }
+            };
+            match IncomingFileStream::create(
+                transfer_id,
+                TransferDirection::Upload,
+                &dest_dir,
+                &file_name,
+                dest_dir.to_string_lossy().to_string(),
+                total_size,
+                is_clipboard_stage,
+                clipboard_batch_seq,
+            ) {
+                Ok(stream) => {
+                    let clean_name = stream.file_name.clone();
+                    host_file_engine.incoming.insert(transfer_id, stream);
+                    ControlledAction::SendReply(PeerMessage::FileTransferReady {
+                        transfer_id,
+                        file_name: clean_name,
+                        total_size,
+                        resume_offset: 0,
+                        error: None,
+                    })
+                }
+                Err(err) => ControlledAction::SendReply(PeerMessage::FileTransferReady {
+                    transfer_id,
+                    file_name,
+                    total_size,
+                    resume_offset: 0,
+                    error: Some(err),
+                }),
+            }
+        }
+        PeerMessage::FileChunk {
+            transfer_id,
+            offset,
+            data,
+        } => {
+            if let Some(inc) = host_file_engine.incoming.get_mut(&transfer_id) {
+                if let Some(ack) = inc.on_chunk(offset, &data) {
+                    return ControlledAction::SendReply(ack);
+                }
+            }
+            ControlledAction::None
+        }
+        PeerMessage::FileChunkAck {
+            transfer_id,
+            next_offset,
+        } => {
+            if let Some(out_s) = host_file_engine.outgoing.get_mut(&transfer_id) {
+                out_s.on_ack(next_offset);
+            }
+            ControlledAction::None
+        }
+        PeerMessage::FileTransferDone {
+            transfer_id,
+            sha256,
+            ..
+        } => {
+            if let Some(inc) = host_file_engine.incoming.remove(&transfer_id) {
+                let is_clip = inc.is_clipboard_stage;
+                let batch_seq = inc.clipboard_batch_seq;
+                return match inc.finalize(&sha256) {
+                    Ok(saved_path) => {
+                        if is_clip {
+                            if let Some(bseq) = batch_seq {
+                                if let Some((expected, paths)) =
+                                    host_file_engine.clip_batches.get_mut(&bseq)
+                                {
+                                    paths.push(saved_path);
+                                    if paths.len() >= *expected {
+                                        let ready_paths = paths.clone();
+                                        host_file_engine.clip_batches.remove(&bseq);
+                                        let _ = clip_watcher.write_files(&ready_paths);
+                                    }
+                                } else {
+                                    let _ = clip_watcher.write_files(&[saved_path]);
+                                }
+                            } else {
+                                let _ = clip_watcher.write_files(&[saved_path]);
+                            }
+                        }
+                        ControlledAction::SendReply(PeerMessage::FileTransferResult {
+                            transfer_id,
+                            ok: true,
+                            message: "OK".to_string(),
+                        })
+                    }
+                    Err(e) => ControlledAction::SendReply(PeerMessage::FileTransferResult {
+                        transfer_id,
+                        ok: false,
+                        message: e,
+                    }),
+                };
+            }
+            ControlledAction::None
+        }
+        PeerMessage::FileTransferResult { transfer_id, .. } => {
+            host_file_engine.outgoing.remove(&transfer_id);
+            ControlledAction::None
+        }
+        PeerMessage::FileTransferCancel { transfer_id, .. } => {
+            host_file_engine.cancel_transfer(transfer_id);
+            ControlledAction::None
+        }
+        // ---- Plan B: Clipboard text from Controller -> Controlled PC ----
+        PeerMessage::ClipboardText { text, .. } => {
+            let _ = clip_watcher.write_text(&text);
+            ControlledAction::None
+        }
         // Requirement 4: Ignore controller mouse/keyboard when controlled PC's local user is active!
         PeerMessage::PointerMove { norm_x, norm_y } => {
             if !local_owner_busy {

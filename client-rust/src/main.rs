@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard_win;
 mod config;
 mod crypto;
 mod desktop_win;
+mod file_transfer;
 mod net;
 mod protocol;
 mod service_win;

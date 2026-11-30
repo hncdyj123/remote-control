@@ -185,6 +185,23 @@ pub struct VideoTile {
     pub jpeg_bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardFileMeta {
+    pub name: String,
+    pub remote_path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
 /// Encrypted payload messages exchanged inside a P2P or Relay session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PeerMessage {
@@ -240,6 +257,69 @@ pub enum PeerMessage {
     FrameAck {
         seq: u32,
     },
+    // ---- Plan A: Dual-Pane Reliable File Transfer ----
+    FileListReq {
+        req_id: u32,
+        path: String,
+    },
+    FileListResp {
+        req_id: u32,
+        path: String,
+        entries: Vec<RemoteFileEntry>,
+        error: Option<String>,
+    },
+    FilePullReq {
+        transfer_id: u32,
+        remote_path: String,
+        resume_offset: u64,
+    },
+    FilePushStart {
+        transfer_id: u32,
+        remote_dir: String,
+        file_name: String,
+        total_size: u64,
+        is_clipboard_stage: bool,
+        clipboard_batch_seq: Option<u32>,
+    },
+    FileTransferReady {
+        transfer_id: u32,
+        file_name: String,
+        total_size: u64,
+        resume_offset: u64,
+        error: Option<String>,
+    },
+    FileChunk {
+        transfer_id: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    FileChunkAck {
+        transfer_id: u32,
+        next_offset: u64,
+    },
+    FileTransferDone {
+        transfer_id: u32,
+        sha256: String,
+        total_size: u64,
+    },
+    FileTransferResult {
+        transfer_id: u32,
+        ok: bool,
+        message: String,
+    },
+    FileTransferCancel {
+        transfer_id: u32,
+        reason: String,
+    },
+    // ---- Plan B: Cross-Machine Clipboard Text & File Sync ----
+    ClipboardText {
+        seq: u32,
+        text: String,
+    },
+    ClipboardFiles {
+        seq: u32,
+        files: Vec<ClipboardFileMeta>,
+    },
     CloseSession {
         reason: String,
     },
@@ -247,6 +327,7 @@ pub enum PeerMessage {
 
 const BINARY_VIDEO_FRAME_TAG: u8 = 0x01;
 const BINARY_VIDEO_TILES_TAG: u8 = 0x02;
+const BINARY_FILE_CHUNK_TAG: u8 = 0x03;
 
 impl PeerMessage {
     /// Encodes `VideoFrame` (`0x01`) and `VideoTiles` (`0x02`) in compact binary format
@@ -292,6 +373,18 @@ impl PeerMessage {
                     out.extend_from_slice(&(t.jpeg_bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(&t.jpeg_bytes);
                 }
+                Ok(out)
+            }
+            PeerMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                let mut out = Vec::with_capacity(13 + data.len());
+                out.push(BINARY_FILE_CHUNK_TAG);
+                out.extend_from_slice(&transfer_id.to_be_bytes());
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(data);
                 Ok(out)
             }
             _ => serde_json::to_vec(self),
@@ -350,6 +443,17 @@ impl PeerMessage {
                 frame_width,
                 frame_height,
                 tiles,
+            });
+        }
+        if bytes.len() >= 13 && bytes[0] == BINARY_FILE_CHUNK_TAG {
+            let transfer_id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            let offset = u64::from_be_bytes([
+                bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12],
+            ]);
+            return Some(PeerMessage::FileChunk {
+                transfer_id,
+                offset,
+                data: bytes[13..].to_vec(),
             });
         }
         serde_json::from_slice::<PeerMessage>(bytes).ok()
@@ -439,6 +543,26 @@ mod tests {
                 assert_eq!(tiles[0].w, 256);
                 assert_eq!(tiles[0].jpeg_bytes, jpeg);
                 assert_eq!(tiles[1].jpeg_bytes, vec![1, 2, 3, 4]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let chunk = PeerMessage::FileChunk {
+            transfer_id: 99,
+            offset: 65536,
+            data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        };
+        let chunk_wire = chunk.encode_wire().unwrap();
+        assert_eq!(chunk_wire.len(), 13 + 4);
+        match PeerMessage::decode_wire(&chunk_wire).unwrap() {
+            PeerMessage::FileChunk {
+                transfer_id,
+                offset,
+                data,
+            } => {
+                assert_eq!(transfer_id, 99);
+                assert_eq!(offset, 65536);
+                assert_eq!(data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

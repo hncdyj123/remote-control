@@ -16,8 +16,12 @@ use crate::config::{
 use crate::desktop_win::{
     desktop_work_area, egui_key_to_win_vk, get_autostart_enabled, set_autostart_enabled,
 };
+use crate::file_transfer::{
+    default_download_dir, format_file_size, list_directory, parent_directory, TransferDirection,
+    TransferStatus,
+};
 use crate::net::{LinkMode, SharedAppState, UiCommand};
-use crate::protocol::PeerMessage;
+use crate::protocol::{PeerMessage, RemoteFileEntry};
 use crate::tray_win::{
     apply_windows_dark_mode, apply_windows_fluent_frame, find_current_thread_main_hwnd,
     native_hide_window, native_show_window, TrayController, TrayEvent,
@@ -199,6 +203,12 @@ pub struct RemoteControlApp {
     incoming_bar_open: bool,
     incoming_bar_collapsed: Arc<AtomicBool>,
     incoming_bar_last_layout: Arc<Mutex<Option<(Vec2, Pos2)>>>,
+    fm_window_open: bool,
+    fm_local_path: String,
+    fm_local_entries: Vec<RemoteFileEntry>,
+    fm_local_selected: std::collections::HashSet<String>,
+    fm_remote_selected: std::collections::HashSet<String>,
+    fm_remote_initialized: bool,
     last_pointer_sent: Instant,
     last_pointer_norm: (f32, f32),
 }
@@ -285,6 +295,12 @@ impl RemoteControlApp {
             incoming_bar_open: false,
             incoming_bar_collapsed: Arc::new(AtomicBool::new(false)),
             incoming_bar_last_layout: Arc::new(Mutex::new(None)),
+            fm_window_open: false,
+            fm_local_path: default_download_dir().to_string_lossy().to_string(),
+            fm_local_entries: Vec::new(),
+            fm_local_selected: std::collections::HashSet::new(),
+            fm_remote_selected: std::collections::HashSet::new(),
+            fm_remote_initialized: false,
             last_pointer_sent: Instant::now(),
             last_pointer_norm: (-1.0, -1.0),
         }
@@ -540,6 +556,7 @@ impl eframe::App for RemoteControlApp {
         self.render_add_device_modal(ctx, p);
         self.render_incoming_floating_viewport(ctx, p);
         self.render_remote_viewer_viewport(ctx);
+        self.render_file_manager_viewport(ctx, p);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1087,7 +1104,10 @@ impl RemoteControlApp {
                                 {
                                     self.show_partner_code = !self.show_partner_code;
                                 }
-                                if code_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                                if code_resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                    && connecting_hint.is_none()
+                                    && self.shared.lock().unwrap().viewer.is_none()
                                 {
                                     trigger_connect = true;
                                 }
@@ -3731,6 +3751,52 @@ impl RemoteControlApp {
 
         if ui
             .add(
+                egui::Button::new(RichText::new("文件传输").size(11.0).color(Color32::WHITE))
+                    .fill(if self.fm_window_open {
+                        Color32::from_rgb(53, 116, 240)
+                    } else {
+                        Color32::from_rgb(48, 52, 60)
+                    })
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0)),
+            )
+            .on_hover_text("打开双栏文件传输管理器（支持下载、上传与剪贴板 Ctrl+C/V 同步）")
+            .clicked()
+        {
+            self.open_file_manager();
+        }
+
+        let pending_clip_count = self
+            .shared
+            .lock()
+            .unwrap()
+            .viewer
+            .as_ref()
+            .and_then(|v| v.file_manager.pending_remote_clip_files.as_ref())
+            .map(|(_, f)| f.len())
+            .unwrap_or(0);
+        if pending_clip_count > 0 {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("拉取剪贴板({pending_clip_count})"))
+                            .size(11.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(217, 119, 6))
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0)),
+                )
+                .on_hover_text("将远端已复制的大文件拉取到本机剪贴板，完成后可直接 Ctrl+V 粘贴")
+                .clicked()
+            {
+                let _ = cmd_tx.send(UiCommand::ClipboardPullPendingFiles);
+                self.open_file_manager();
+            }
+        }
+
+        if ui
+            .add(
                 egui::Button::new(RichText::new("Ctrl+Alt+Del").size(11.0).color(Color32::WHITE))
                     .fill(Color32::from_rgb(48, 52, 60))
                     .stroke(Stroke::NONE)
@@ -3855,6 +3921,50 @@ impl RemoteControlApp {
         {
             let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SendCtrlAltDel));
         }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("文件传输").size(11.0).color(Color32::WHITE))
+                    .fill(if self.fm_window_open {
+                        Color32::from_rgb(53, 116, 240)
+                    } else {
+                        Color32::from_rgb(48, 52, 60)
+                    })
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0)),
+            )
+            .on_hover_text("打开双栏文件传输管理器（支持下载、上传与剪贴板 Ctrl+C/V 同步）")
+            .clicked()
+        {
+            self.open_file_manager();
+        }
+        let pending_clip_count = self
+            .shared
+            .lock()
+            .unwrap()
+            .viewer
+            .as_ref()
+            .and_then(|v| v.file_manager.pending_remote_clip_files.as_ref())
+            .map(|(_, f)| f.len())
+            .unwrap_or(0);
+        if pending_clip_count > 0 {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("拉取剪贴板({pending_clip_count})"))
+                            .size(11.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(217, 119, 6))
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0)),
+                )
+                .on_hover_text("将远端已复制的大文件拉取到本机剪贴板，完成后可直接 Ctrl+V 粘贴")
+                .clicked()
+            {
+                let _ = cmd_tx.send(UiCommand::ClipboardPullPendingFiles);
+                self.open_file_manager();
+            }
+        }
         for pr in [
             ImageQualityPreset::Original8K,
             ImageQualityPreset::Ultra4K,
@@ -3912,6 +4022,606 @@ impl RemoteControlApp {
                     max_fps: self.viewer_p2p_max_fps,
                 }));
             }
+        }
+    }
+    fn open_file_manager(&mut self) {
+        self.fm_window_open = true;
+        self.refresh_local_files();
+        if !self.fm_remote_initialized {
+            self.fm_remote_initialized = true;
+            let _ = self.cmd_tx.send(UiCommand::FileListRemote {
+                path: "~desktop".to_string(),
+            });
+        }
+    }
+
+    fn refresh_local_files(&mut self) {
+        if let Ok((resolved, entries)) = list_directory(&self.fm_local_path) {
+            self.fm_local_path = resolved;
+            self.fm_local_entries = entries;
+            self.fm_local_selected.clear();
+        }
+    }
+
+    fn render_file_manager_viewport(&mut self, ctx: &Context, p: ThemePalette) {
+        let vp_id = ViewportId::from_hash_of("rc_file_manager_window");
+        let fm_snap = {
+            let st = self.shared.lock().unwrap();
+            st.viewer.as_ref().map(|v| {
+                (
+                    v.peer_name.clone(),
+                    v.peer_id.clone(),
+                    v.file_manager.clone(),
+                )
+            })
+        };
+
+        let Some((peer_name, peer_id, fm_state)) = fm_snap else {
+            if self.fm_window_open {
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(false));
+                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Close);
+                self.fm_window_open = false;
+            }
+            self.fm_remote_initialized = false;
+            self.fm_local_selected.clear();
+            self.fm_remote_selected.clear();
+            return;
+        };
+
+        if !self.fm_window_open {
+            return;
+        }
+
+        let title = format!(
+            "文件传输 - {} ({})",
+            peer_name,
+            AppConfig::format_device_id(&peer_id)
+        );
+        let builder = ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([920.0, 580.0])
+            .with_min_inner_size([740.0, 440.0]);
+
+        let mut close_fm = false;
+        let cmd_tx = self.cmd_tx.clone();
+        let mut navigate_local: Option<String> = None;
+        let mut navigate_remote: Option<String> = None;
+        let mut download_list: Vec<String> = Vec::new();
+        let mut upload_list: Vec<String> = Vec::new();
+        let mut cancel_tid: Option<u32> = None;
+        let mut toggle_clip_sync: Option<bool> = None;
+        let mut trigger_pull_pending_clip = false;
+
+        ctx.show_viewport_immediate(vp_id, builder, |vctx, _class| {
+            if vctx.input(|i| i.viewport().close_requested()) {
+                close_fm = true;
+            }
+
+            // Top strip: Clipboard sync switch + pending large clipboard banner
+            egui::TopBottomPanel::top("fm_top_bar")
+                .frame(
+                    Frame::none()
+                        .fill(p.sidebar_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::symmetric(14.0, 8.0)),
+                )
+                .show(vctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut sync_on = fm_state.clipboard_sync_enabled;
+                        if ui
+                            .checkbox(&mut sync_on, "双向剪贴板同步（文字 & ≤20MB 文件 Ctrl+C/V）")
+                            .changed()
+                        {
+                            toggle_clip_sync = Some(sync_on);
+                        }
+
+                        if let Some(hint) = &fm_state.clip_status_hint {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(hint).size(11.5).color(p.ok));
+                        }
+
+                        if let Some((_seq, files)) = &fm_state.pending_remote_clip_files {
+                            let total_sz: u64 = files.iter().map(|f| f.size).sum();
+                            ui.add_space(12.0);
+                            Frame::none()
+                                .fill(p.warn.linear_multiply(0.18))
+                                .rounding(Rounding::same(5.0))
+                                .inner_margin(Margin::symmetric(8.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "远端已复制 {} 项 ({})",
+                                                files.len(),
+                                                format_file_size(total_sz)
+                                            ))
+                                            .size(11.5)
+                                            .color(p.text_primary),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("下载到本机剪贴板")
+                                                        .size(11.0)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(p.accent)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(4.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            trigger_pull_pending_clip = true;
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+
+            // Bottom transfer queue drawer
+            egui::TopBottomPanel::bottom("fm_transfer_queue")
+                .exact_height(150.0)
+                .frame(
+                    Frame::none()
+                        .fill(p.sidebar_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .inner_margin(Margin::symmetric(14.0, 8.0)),
+                )
+                .show(vctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("传输任务队列 ({})", fm_state.transfers.len()))
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("端到端加密 · SHA-256 自动校验")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    if fm_state.transfers.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "暂无传输任务：可在下方勾选文件点击下载/上传，或直接在远端按 Ctrl+C 复制文件。",
+                            )
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt("fm_queue_scroll")
+                            .show(ui, |ui| {
+                                for item in &fm_state.transfers {
+                                    let pct = if item.total_size > 0 {
+                                        (item.transferred_bytes as f32 / item.total_size as f32)
+                                            .clamp(0.0, 1.0)
+                                    } else if item.status == TransferStatus::Completed {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let dir_lbl = if item.is_clipboard_stage {
+                                            "剪贴板"
+                                        } else if item.direction == TransferDirection::Download {
+                                            "下载"
+                                        } else {
+                                            "上传"
+                                        };
+                                        let dir_col = match item.direction {
+                                            TransferDirection::Download => p.accent,
+                                            TransferDirection::Upload => p.ok,
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("[{dir_lbl}]"))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(dir_col),
+                                        );
+                                        ui.label(
+                                            RichText::new(truncate_text(&item.file_name, 26))
+                                                .size(11.5)
+                                                .color(p.text_primary),
+                                        );
+                                        ui.add(
+                                            egui::ProgressBar::new(pct)
+                                                .desired_width(150.0)
+                                                .text(format!("{:.0}%", pct * 100.0)),
+                                        );
+                                        let spd = if item.status == TransferStatus::Active {
+                                            format!("{}/s", format_file_size(item.bytes_per_sec as u64))
+                                        } else {
+                                            format_file_size(item.total_size)
+                                        };
+                                        ui.label(
+                                            RichText::new(spd).size(11.0).color(p.text_secondary),
+                                        );
+                                        let st_col = match item.status {
+                                            TransferStatus::Completed => p.ok,
+                                            TransferStatus::Failed => p.danger,
+                                            TransferStatus::Cancelled => p.text_muted,
+                                            _ => p.accent,
+                                        };
+                                        ui.label(
+                                            RichText::new(&item.message).size(11.0).color(st_col),
+                                        );
+                                        if matches!(
+                                            item.status,
+                                            TransferStatus::Active | TransferStatus::Pending
+                                        ) && ui.small_button("取消").clicked()
+                                        {
+                                            cancel_tid = Some(item.transfer_id);
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                });
+
+            // Center dual-pane: Left = Local PC, Right = Controlled PC
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::none()
+                        .fill(p.canvas_bg)
+                        .inner_margin(Margin::symmetric(12.0, 10.0)),
+                )
+                .show(vctx, |ui| {
+                    let total_w = ui.available_width();
+                    let pane_w = ((total_w - 14.0) * 0.5).max(200.0);
+                    let pane_h = ui.available_height();
+
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+
+                        // ---- LEFT PANE: LOCAL FILES ----
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pane_w, pane_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("本机文件")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("上传选中 →")
+                                                        .size(11.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(p.accent)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(5.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            for sel in &self.fm_local_selected {
+                                                upload_list.push(sel.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("盘符").clicked() {
+                                        navigate_local = Some(String::new());
+                                    }
+                                    if ui.small_button("桌面").clicked() {
+                                        navigate_local = Some("~desktop".to_string());
+                                    }
+                                    if ui.small_button("下载").clicked() {
+                                        navigate_local = Some("~downloads".to_string());
+                                    }
+                                    if ui.small_button("↑ 上级").clicked() {
+                                        navigate_local = Some(parent_directory(&self.fm_local_path));
+                                    }
+                                    if ui.small_button("刷新").clicked() {
+                                        navigate_local = Some(self.fm_local_path.clone());
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(if self.fm_local_path.is_empty() {
+                                        "此电脑 (全部盘符)"
+                                    } else {
+                                        &self.fm_local_path
+                                    })
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                Frame::none()
+                                    .fill(p.surface_subtle)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::same(6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_height(ui.available_height());
+                                        ScrollArea::vertical()
+                                            .id_salt("fm_local_scroll")
+                                            .show(ui, |ui| {
+                                                for entry in &self.fm_local_entries {
+                                                    ui.horizontal(|ui| {
+                                                        if !entry.is_dir {
+                                                            let mut checked = self
+                                                                .fm_local_selected
+                                                                .contains(&entry.path);
+                                                            if ui.checkbox(&mut checked, "").changed()
+                                                            {
+                                                                if checked {
+                                                                    self.fm_local_selected
+                                                                        .insert(entry.path.clone());
+                                                                } else {
+                                                                    self.fm_local_selected
+                                                                        .remove(&entry.path);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            ui.add_space(22.0);
+                                                        }
+                                                        let tag = if entry.is_dir {
+                                                            "[目录]"
+                                                        } else {
+                                                            "[文件]"
+                                                        };
+                                                        let resp = ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{tag} {}",
+                                                                    truncate_text(&entry.name, 30)
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(if entry.is_dir {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_primary
+                                                                }),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        );
+                                                        if resp.double_clicked() {
+                                                            if entry.is_dir {
+                                                                navigate_local =
+                                                                    Some(entry.path.clone());
+                                                            } else {
+                                                                upload_list
+                                                                    .push(entry.path.clone());
+                                                            }
+                                                        }
+                                                        if !entry.is_dir {
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            format_file_size(
+                                                                                entry.size,
+                                                                            ),
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(p.text_muted),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                    });
+                            },
+                        );
+
+                        // ---- RIGHT PANE: REMOTE (CONTROLLED) FILES ----
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(pane_w, pane_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("被控端文件")
+                                            .size(13.5)
+                                            .strong()
+                                            .color(p.text_primary),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("← 下载选中到本机")
+                                                        .size(11.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(p.ok)
+                                                .stroke(Stroke::NONE)
+                                                .rounding(Rounding::same(5.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            for sel in &self.fm_remote_selected {
+                                                download_list.push(sel.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("盘符").clicked() {
+                                        navigate_remote = Some(String::new());
+                                    }
+                                    if ui.small_button("桌面").clicked() {
+                                        navigate_remote = Some("~desktop".to_string());
+                                    }
+                                    if ui.small_button("下载").clicked() {
+                                        navigate_remote = Some("~downloads".to_string());
+                                    }
+                                    if ui.small_button("↑ 上级").clicked() {
+                                        navigate_remote =
+                                            Some(parent_directory(&fm_state.remote_path));
+                                    }
+                                    if ui.small_button("刷新").clicked() {
+                                        navigate_remote = Some(fm_state.remote_path.clone());
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(if fm_state.remote_loading {
+                                        "正在读取被控端目录..."
+                                    } else if fm_state.remote_path.is_empty() {
+                                        "被控端此电脑 (全部盘符)"
+                                    } else {
+                                        &fm_state.remote_path
+                                    })
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                Frame::none()
+                                    .fill(p.surface_subtle)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::same(6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.set_height(ui.available_height());
+                                        if let Some(err) = &fm_state.remote_error {
+                                            ui.label(
+                                                RichText::new(err).size(12.0).color(p.danger),
+                                            );
+                                        }
+                                        ScrollArea::vertical()
+                                            .id_salt("fm_remote_scroll")
+                                            .show(ui, |ui| {
+                                                for entry in &fm_state.remote_entries {
+                                                    ui.horizontal(|ui| {
+                                                        if !entry.is_dir {
+                                                            let mut checked = self
+                                                                .fm_remote_selected
+                                                                .contains(&entry.path);
+                                                            if ui.checkbox(&mut checked, "").changed()
+                                                            {
+                                                                if checked {
+                                                                    self.fm_remote_selected
+                                                                        .insert(entry.path.clone());
+                                                                } else {
+                                                                    self.fm_remote_selected
+                                                                        .remove(&entry.path);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            ui.add_space(22.0);
+                                                        }
+                                                        let tag = if entry.is_dir {
+                                                            "[目录]"
+                                                        } else {
+                                                            "[文件]"
+                                                        };
+                                                        let resp = ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{tag} {}",
+                                                                    truncate_text(&entry.name, 30)
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(if entry.is_dir {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_primary
+                                                                }),
+                                                            )
+                                                            .sense(Sense::click()),
+                                                        );
+                                                        if resp.double_clicked() {
+                                                            if entry.is_dir {
+                                                                navigate_remote =
+                                                                    Some(entry.path.clone());
+                                                            } else {
+                                                                download_list
+                                                                    .push(entry.path.clone());
+                                                            }
+                                                        }
+                                                        if !entry.is_dir {
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            format_file_size(
+                                                                                entry.size,
+                                                                            ),
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(p.text_muted),
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                            });
+                                    });
+                            },
+                        );
+                    });
+                });
+        });
+
+        if close_fm {
+            self.fm_window_open = false;
+        }
+        if let Some(enabled) = toggle_clip_sync {
+            let mut st = self.shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.file_manager.clipboard_sync_enabled = enabled;
+            }
+        }
+        if trigger_pull_pending_clip {
+            let _ = cmd_tx.send(UiCommand::ClipboardPullPendingFiles);
+        }
+        if let Some(path) = navigate_local {
+            self.fm_local_path = path;
+            self.refresh_local_files();
+        }
+        if let Some(path) = navigate_remote {
+            self.fm_remote_selected.clear();
+            let _ = cmd_tx.send(UiCommand::FileListRemote { path });
+        }
+        if !download_list.is_empty() {
+            let dest_dir = if self.fm_local_path.trim().is_empty() {
+                default_download_dir()
+            } else {
+                std::path::PathBuf::from(&self.fm_local_path)
+            };
+            for rpath in download_list {
+                let _ = cmd_tx.send(UiCommand::FileDownload {
+                    remote_path: rpath,
+                    local_dir: dest_dir.clone(),
+                });
+            }
+            self.fm_remote_selected.clear();
+        }
+        if !upload_list.is_empty() {
+            let rdir = if fm_state.remote_path.trim().is_empty() {
+                "~downloads".to_string()
+            } else {
+                fm_state.remote_path.clone()
+            };
+            for lpath in upload_list {
+                let _ = cmd_tx.send(UiCommand::FileUpload {
+                    local_path: std::path::PathBuf::from(lpath),
+                    remote_dir: rdir.clone(),
+                });
+            }
+            self.fm_local_selected.clear();
+        }
+        if let Some(tid) = cancel_tid {
+            let _ = cmd_tx.send(UiCommand::FileCancel { transfer_id: tid });
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.rc.server;
 
 import com.rc.server.common.dto.AccessClaimsDTO;
+import com.rc.server.common.exception.ServiceException;
 import com.rc.server.common.param.CreateUserParam;
 import com.rc.server.common.util.DeviceIdUtil;
 import com.rc.server.common.util.RelayTokenUtil;
@@ -80,6 +81,16 @@ class RelayTokenUtilTest {
 
         store.authorizeAndRecordDevice("480 218 161", "Alice-PC", "Windows", "alice", "user", "1.2.3.4");
         Assertions.assertEquals(1, store.listDevices(null).size());
+        Assertions.assertEquals(1, store.listUserDevices("alice", null).size());
+        Assertions.assertEquals(0, store.listUserDevices("admin", null).size());
+
+        store.updateUserDeviceRemark("alice", "480218161", "公司主力机");
+        Assertions.assertEquals("公司主力机", store.listUserDevices("alice", null).get(0).getRemark());
+        Assertions.assertThrows(
+                ServiceException.class,
+                () -> store.updateUserDeviceRemark("admin", "480218161", "越权修改"));
+        Assertions.assertTrue(store.unbindUserDevice("alice", "480218161"));
+        Assertions.assertEquals(0, store.listUserDevices("alice", null).size());
     }
 
     @Test

@@ -167,6 +167,34 @@ public interface AuthStoreService {
     boolean deleteDevice(String deviceId);
 
     /**
+     * 查询指定用户自己名下的设备列表（融合实时在线状态）.
+     *
+     * @param username  当前登录用户名
+     * @param onlineMap 当前在线设备映射
+     * @return 当前用户设备列表
+     */
+    List<AdminDeviceVO> listUserDevices(String username, Map<String, OnlineDeviceVO> onlineMap);
+
+    /**
+     * 普通用户修改自己名下设备的备注信息.
+     *
+     * @param username 当前登录用户名
+     * @param deviceId 设备识别码
+     * @param remark   新备注
+     * @return 更新后的设备视图
+     */
+    AdminDeviceVO updateUserDeviceRemark(String username, String deviceId, String remark);
+
+    /**
+     * 普通用户解绑（删除）自己名下的设备记录.
+     *
+     * @param username 当前登录用户名
+     * @param deviceId 设备识别码
+     * @return 解绑成功返回 true
+     */
+    boolean unbindUserDevice(String username, String deviceId);
+
+    /**
      * 判断来源 IP 当前是否处于防扫描封禁期.
      *
      * @param ip 来源 IP

@@ -99,6 +99,30 @@ pub struct IncomingSessionView {
     pub started_at_instant: Instant,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountDeviceItem {
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub os_name: String,
+    #[serde(default)]
+    pub owner_username: String,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_seen_ms: u64,
+    #[serde(default)]
+    pub remark: String,
+}
+
 pub struct SharedAppState {
     pub config: AppConfig,
     pub history: Vec<ControlRecord>,
@@ -108,6 +132,8 @@ pub struct SharedAppState {
     pub public_udp_addr: String,
     pub local_udp_port: u16,
     pub online_peers: HashMap<String, String>,
+    pub account_devices: Vec<AccountDeviceItem>,
+    pub account_devices_loading: bool,
     pub toast_message: Option<(String, Instant)>,
     pub connecting_hint: Option<String>,
     pub auth_loading: bool,
@@ -144,6 +170,14 @@ pub enum UiCommand {
     AccountLogout,
     ReconnectSignal,
     RefreshOnlinePeers,
+    RefreshAccountDevices,
+    UpdateAccountDeviceRemark {
+        device_id: String,
+        remark: String,
+    },
+    UnbindAccountDevice {
+        device_id: String,
+    },
     StartRemoteControl {
         target_id: String,
         raw_code: String,
@@ -483,6 +517,101 @@ struct HttpLoginData {
     relay_port: u16,
 }
 
+fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + crlf_rel]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        pos += crlf_rel + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = (pos + chunk_len).min(raw.len());
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+        if raw.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+async fn http_request_json<T: serde::de::DeserializeOwned>(
+    method: &str,
+    host: &str,
+    http_port: u16,
+    path: &str,
+    bearer_token: Option<&str>,
+    body_json: Option<&str>,
+) -> Result<T, String> {
+    let addr = format!("{host}:{http_port}");
+    let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&addr))
+        .await
+        .map_err(|_| format!("连接服务器 {addr} 超时"))?
+        .map_err(|e| format!("无法连接服务器 {addr}: {e}"))?;
+    let _ = stream.set_nodelay(true);
+
+    let auth_hdr = bearer_token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let body_str = body_json.unwrap_or("");
+    let content_hdr = if body_json.is_some() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_str.len()
+        )
+    } else {
+        "Content-Length: 0\r\n".to_string()
+    };
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_hdr}{content_hdr}Connection: close\r\n\r\n{body_str}"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("发送请求失败: {e}"))?;
+
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut raw))
+        .await
+        .map_err(|_| "服务器响应超时".to_string())?
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+
+    let body_start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .ok_or_else(|| "服务器返回无效 HTTP 响应".to_string())?;
+    let header_str = String::from_utf8_lossy(&raw[..body_start]).to_ascii_lowercase();
+    let is_chunked = header_str.contains("transfer-encoding: chunked");
+    let body_bytes = if is_chunked {
+        decode_chunked_body(&raw[body_start..])
+    } else {
+        raw[body_start..].to_vec()
+    };
+    let env: HttpAjaxEnvelope<T> = serde_json::from_slice(&body_bytes)
+        .map_err(|e| format!("解析响应失败: {e}"))?;
+    if env.code != 200 {
+        return Err(if env.msg.is_empty() {
+            format!("请求失败 (code={})", env.code)
+        } else {
+            env.msg
+        });
+    }
+    env.data.ok_or_else(|| "响应缺少 data 字段".to_string())
+}
+
 async fn http_post_json<T: serde::de::DeserializeOwned>(
     host: &str,
     http_port: u16,
@@ -490,50 +619,122 @@ async fn http_post_json<T: serde::de::DeserializeOwned>(
     bearer_token: Option<&str>,
     body_json: &str,
 ) -> Result<T, String> {
-    let addr = format!("{host}:{http_port}");
-    let mut stream = tokio::time::timeout(Duration::from_secs(6), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("连接认证服务器 {addr} 超时"))?
-        .map_err(|e| format!("无法连接认证服务器 {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
+    http_request_json("POST", host, http_port, path, bearer_token, Some(body_json)).await
+}
 
-    let auth_hdr = bearer_token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
-        body_json.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("发送认证请求失败: {e}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| format!("发送认证请求失败: {e}"))?;
+fn spawn_fetch_account_devices(shared: Arc<Mutex<SharedAppState>>, silent: bool) {
+    let (host, http_port, token) = {
+        let mut st = shared.lock().unwrap();
+        if st.config.auth_token.trim().is_empty() || st.config.server_host.trim().is_empty() {
+            return;
+        }
+        if !silent {
+            st.account_devices_loading = true;
+            st.request_repaint();
+        }
+        (
+            st.config.server_host.trim().to_string(),
+            st.config.http_port,
+            st.config.auth_token.clone(),
+        )
+    };
+    tokio::spawn(async move {
+        let res = http_request_json::<Vec<AccountDeviceItem>>(
+            "GET",
+            &host,
+            http_port,
+            "/api/user/devices",
+            Some(&token),
+            None,
+        )
+        .await;
+        let mut st = shared.lock().unwrap();
+        st.account_devices_loading = false;
+        match res {
+            Ok(list) => {
+                st.account_devices = list;
+                st.request_repaint();
+            }
+            Err(err) => {
+                if !silent {
+                    st.push_toast(format!("刷新账号设备列表失败: {err}"));
+                }
+            }
+        }
+    });
+}
 
-    let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(8), stream.read_to_end(&mut raw))
+fn spawn_update_account_device_remark(
+    shared: Arc<Mutex<SharedAppState>>,
+    device_id: String,
+    remark: String,
+) {
+    let (host, http_port, token) = {
+        let st = shared.lock().unwrap();
+        (
+            st.config.server_host.trim().to_string(),
+            st.config.http_port,
+            st.config.auth_token.clone(),
+        )
+    };
+    tokio::spawn(async move {
+        let norm = AppConfig::normalize_device_id(&device_id);
+        let body = serde_json::json!({ "remark": remark.trim() }).to_string();
+        let path = format!("/api/user/devices/{norm}");
+        match http_request_json::<AccountDeviceItem>(
+            "PUT",
+            &host,
+            http_port,
+            &path,
+            Some(&token),
+            Some(&body),
+        )
         .await
-        .map_err(|_| "认证服务器响应超时".to_string())?
-        .map_err(|e| format!("读取认证响应失败: {e}"))?;
+        {
+            Ok(updated) => {
+                let mut st = shared.lock().unwrap();
+                if let Some(item) = st.account_devices.iter_mut().find(|d| d.device_id == norm) {
+                    item.remark = updated.remark;
+                }
+                st.push_toast("设备备注已保存");
+            }
+            Err(err) => {
+                shared
+                    .lock()
+                    .unwrap()
+                    .push_toast(format!("保存设备备注失败: {err}"));
+            }
+        }
+    });
+}
 
-    let body_start = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .ok_or_else(|| "认证服务器返回无效 HTTP 响应".to_string())?;
-    let env: HttpAjaxEnvelope<T> = serde_json::from_slice(&raw[body_start..])
-        .map_err(|e| format!("解析认证响应失败: {e}"))?;
-    if env.code != 200 {
-        return Err(if env.msg.is_empty() {
-            format!("认证失败 (code={})", env.code)
-        } else {
-            env.msg
-        });
-    }
-    env.data.ok_or_else(|| "认证响应缺少 data 字段".to_string())
+fn spawn_unbind_account_device(shared: Arc<Mutex<SharedAppState>>, device_id: String) {
+    let (host, http_port, token) = {
+        let st = shared.lock().unwrap();
+        (
+            st.config.server_host.trim().to_string(),
+            st.config.http_port,
+            st.config.auth_token.clone(),
+        )
+    };
+    tokio::spawn(async move {
+        let norm = AppConfig::normalize_device_id(&device_id);
+        let path = format!("/api/user/devices/{norm}");
+        match http_request_json::<bool>("DELETE", &host, http_port, &path, Some(&token), None).await
+        {
+            Ok(_) => {
+                let mut st = shared.lock().unwrap();
+                st.account_devices.retain(|d| d.device_id != norm);
+                st.push_toast(format!("已解绑设备 {}", AppConfig::format_device_id(&norm)));
+            }
+            Err(err) => {
+                shared
+                    .lock()
+                    .unwrap()
+                    .push_toast(format!("解绑设备失败: {err}"));
+            }
+        }
+    });
 }
 
 async fn perform_account_login(
@@ -793,6 +994,7 @@ async fn run_engine_loop(
                     if !saved_ids.is_empty() {
                         let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
                     }
+                    spawn_fetch_account_devices(shared.clone(), true);
                 }
 
                 Some(cmd) = cmd_rx.recv() => {
@@ -830,6 +1032,7 @@ async fn run_engine_loop(
                             st.viewer = None;
                             st.incoming = None;
                             st.signal_connected = false;
+                            st.account_devices.clear();
                             st.config.auth_token.clear();
                             st.config.auth_token_expires_at = 0;
                             let _ = storage.save_config(&st.config);
@@ -849,6 +1052,16 @@ async fn run_engine_loop(
                             if !ids.is_empty() {
                                 let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: ids });
                             }
+                            spawn_fetch_account_devices(shared.clone(), true);
+                        }
+                        UiCommand::RefreshAccountDevices => {
+                            spawn_fetch_account_devices(shared.clone(), false);
+                        }
+                        UiCommand::UpdateAccountDeviceRemark { device_id, remark } => {
+                            spawn_update_account_device_remark(shared.clone(), device_id, remark);
+                        }
+                        UiCommand::UnbindAccountDevice { device_id } => {
+                            spawn_unbind_account_device(shared.clone(), device_id);
                         }
                         UiCommand::StartRemoteControl { target_id, raw_code } => {
                             let norm_target = AppConfig::normalize_device_id(&target_id);
@@ -876,7 +1089,11 @@ async fn run_engine_loop(
                                     st.push_toast("正在连接或已连接该设备，请勿重复发起");
                                     continue;
                                 }
-                                if raw_code.trim().is_empty() {
+                                let is_same_account_device = st
+                                    .account_devices
+                                    .iter()
+                                    .any(|d| d.device_id == norm_target);
+                                if raw_code.trim().is_empty() && !is_same_account_device {
                                     st.push_toast("请输入伙伴验证码");
                                     continue;
                                 }
@@ -891,7 +1108,11 @@ async fn run_engine_loop(
 
                             let session_id = Uuid::new_v4().to_string();
                             let kx = KeyExchangePair::generate();
-                            let auth_proof = build_auth_proof(&session_id, &norm_target, raw_code.trim());
+                            let auth_proof = if raw_code.trim().is_empty() {
+                                String::new()
+                            } else {
+                                build_auth_proof(&session_id, &norm_target, raw_code.trim())
+                            };
                             let cands = udp_mux.local_candidates();
 
                             let _ = sig_out_tx.send(SignalMessage::ConnectReq {
@@ -903,6 +1124,7 @@ async fn run_engine_loop(
                                 controller_public_key: kx.public_hex.clone(),
                                 controller_candidates: cands,
                                 force_relay,
+                                same_owner: false,
                             });
 
                             pending_ctrl = Some(PendingControllerHandshake {
@@ -1027,6 +1249,7 @@ async fn run_engine_loop(
                             if !saved_ids.is_empty() {
                                 let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
                             }
+                            spawn_fetch_account_devices(shared.clone(), true);
                         }
                         SignalMessage::HeartbeatAck { public_udp_addr, .. } => {
                             if let Some(u) = public_udp_addr {
@@ -1045,6 +1268,7 @@ async fn run_engine_loop(
                             from_device_name,
                             auth_proof,
                             controller_public_key,
+                            same_owner,
                             ..
                         } => {
                             let (cfg_snapshot, already_busy, mutual_conflict) = {
@@ -1092,7 +1316,17 @@ async fn run_engine_loop(
                                 continue;
                             }
 
-                            let Some(matched_auth) = verify_incoming_auth(&cfg_snapshot, &session_id, &auth_proof) else {
+                            let matched_opt = if same_owner && cfg_snapshot.allow_same_owner_direct_connect {
+                                Some("SAME_OWNER")
+                            } else {
+                                verify_incoming_auth(&cfg_snapshot, &session_id, &auth_proof)
+                            };
+                            let Some(matched_auth) = matched_opt else {
+                                let reject_reason = if same_owner && auth_proof.trim().is_empty() {
+                                    "对方未开启同账号免密直连，请输入验证码"
+                                } else {
+                                    "验证码不正确或已失效"
+                                };
                                 let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                                 let rec = ControlRecord {
                                     id: Uuid::new_v4().to_string(),
@@ -1104,18 +1338,18 @@ async fn run_engine_loop(
                                     started_at: now_str.clone(),
                                     ended_at: now_str,
                                     duration_sec: 0,
-                                    result_note: "对方输入的验证码不匹配，已拦截".to_string(),
+                                    result_note: reject_reason.to_string(),
                                 };
                                 let updated = storage.append_history(rec);
                                 {
                                     let mut st = shared.lock().unwrap();
                                     st.history = updated;
-                                    st.push_toast(format!("已拦截来自 {} 的错误验证码连接请求", AppConfig::format_device_id(&from_device_id)));
+                                    st.push_toast(format!("已拦截来自 {} 的连接请求: {}", AppConfig::format_device_id(&from_device_id), reject_reason));
                                 }
                                 let _ = sig_out_tx.send(SignalMessage::ConnectResp {
                                     session_id,
                                     accepted: false,
-                                    reason: "验证码不正确或已失效".to_string(),
+                                    reason: reject_reason.to_string(),
                                     auth_type: String::new(),
                                     controlled_device_id: cfg_snapshot.device_id,
                                     controlled_device_name: cfg_snapshot.device_name,
@@ -1646,10 +1880,10 @@ fn spawn_controller_session(
         udp_mux.routes.write().await.remove(&tag);
 
         let ended_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let auth_label = if auth_type == "PERMANENT" {
-            "长期验证码"
-        } else {
-            "单次验证码"
+        let auth_label = match auth_type.as_str() {
+            "PERMANENT" => "长期验证码",
+            "SAME_OWNER" => "同账号免密直连",
+            _ => "单次验证码",
         };
         let end_note_toast = if end_note != "正常结束远控" && end_note != "主控端主动断开" {
             Some(format!("远控会话已断开: {end_note}"))
@@ -2715,10 +2949,10 @@ fn spawn_controlled_session(
     tokio::spawn(async move {
         let started_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let started_inst = Instant::now();
-        let auth_label = if pc.auth_type_code == "PERMANENT" {
-            "长期验证码"
-        } else {
-            "单次验证码"
+        let auth_label = match pc.auth_type_code {
+            "PERMANENT" => "长期验证码",
+            "SAME_OWNER" => "同账号免密直连",
+            _ => "单次验证码",
         };
 
         let (my_device_id, p2p_timeout_ms) = {

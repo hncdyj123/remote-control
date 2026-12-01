@@ -88,6 +88,25 @@ struct KickDeviceParam {
     device_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDeviceRemarkParam {
+    remark: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserDeviceVO {
+    device_id: String,
+    device_name: String,
+    os_name: String,
+    owner_username: String,
+    online: bool,
+    enabled: bool,
+    last_seen_ms: u64,
+    remark: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AdminDeviceVO {
@@ -429,6 +448,102 @@ async fn dispatch_api(
             }
             Err(e) => err_json("HTTP/1.1 400 Bad Request", 400, e),
         };
+    }
+
+    // ---- Current User's Own Devices (strictly ownerUsername == current user) ----
+    if method == "GET" && path == "/api/user/devices" {
+        let claims = match authenticate_bearer(req.auth_header.as_deref(), state).await {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let online_map = state.devices.read().await.clone();
+        let store = state.auth_store.read().await;
+        let mut list: Vec<UserDeviceVO> = store
+            .data
+            .devices
+            .values()
+            .filter(|rec| rec.owner_username == claims.username)
+            .map(|rec| {
+                let live = online_map.get(&rec.device_id);
+                UserDeviceVO {
+                    device_id: rec.device_id.clone(),
+                    device_name: live
+                        .map(|l| l.device_name.clone())
+                        .unwrap_or_else(|| rec.device_name.clone()),
+                    os_name: live
+                        .map(|l| l.os_name.clone())
+                        .unwrap_or_else(|| rec.os_name.clone()),
+                    owner_username: rec.owner_username.clone(),
+                    online: live.is_some(),
+                    enabled: rec.enabled,
+                    last_seen_ms: rec.last_online_at_ms,
+                    remark: rec.remark.clone(),
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        return ok_json(list);
+    }
+
+    if let Some(dev_id_raw) = path.strip_prefix("/api/user/devices/") {
+        let claims = match authenticate_bearer(req.auth_header.as_deref(), state).await {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let norm = normalize_device_id(&url_decode_segment(dev_id_raw));
+        if norm.is_empty() {
+            return err_json("HTTP/1.1 400 Bad Request", 400, "设备识别码格式无效");
+        }
+        if method == "PUT" {
+            let Ok(param) = serde_json::from_slice::<UpdateDeviceRemarkParam>(&req.body) else {
+                return err_json("HTTP/1.1 400 Bad Request", 400, "请求体格式无效");
+            };
+            let mut store = state.auth_store.write().await;
+            let Some(existing) = store.data.devices.get(&norm) else {
+                return err_json("HTTP/1.1 400 Bad Request", 400, "设备不存在");
+            };
+            if existing.owner_username != claims.username {
+                return err_json("HTTP/1.1 403 Forbidden", 403, "只能修改自己名下设备的备注");
+            }
+            return match store.update_device(&norm, None, None, Some(&param.remark)) {
+                Ok((dev, _)) => {
+                    let online = state.devices.read().await.contains_key(&norm);
+                    ok_json(UserDeviceVO {
+                        device_id: dev.device_id,
+                        device_name: dev.device_name,
+                        os_name: dev.os_name,
+                        owner_username: dev.owner_username,
+                        online,
+                        enabled: dev.enabled,
+                        last_seen_ms: dev.last_online_at_ms,
+                        remark: dev.remark,
+                    })
+                }
+                Err(e) => err_json("HTTP/1.1 400 Bad Request", 400, e),
+            };
+        }
+        if method == "DELETE" {
+            let is_owner = {
+                let store = state.auth_store.read().await;
+                match store.data.devices.get(&norm) {
+                    None => return err_json("HTTP/1.1 400 Bad Request", 400, "设备不存在"),
+                    Some(dev) => dev.owner_username == claims.username,
+                }
+            };
+            if !is_owner {
+                return err_json("HTTP/1.1 403 Forbidden", 403, "只能解绑自己名下的设备");
+            }
+            let _ = state.kick_device(&norm).await;
+            return match state.auth_store.write().await.delete_device(&norm) {
+                Ok(()) => ok_json(true),
+                Err(e) => err_json("HTTP/1.1 400 Bad Request", 400, e),
+            };
+        }
     }
 
     // ---- Admin-Only Endpoints ----

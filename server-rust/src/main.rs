@@ -563,6 +563,7 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                 controller_public_key,
                 controller_candidates,
                 force_relay,
+                same_owner: _,
             } => {
                 let Some(from_norm) = registered_id.clone() else {
                     break;
@@ -591,6 +592,8 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                     .and_then(|d| d.public_udp_addr.clone());
                 drop(devs);
 
+                let same_owner =
+                    !owner_username.is_empty() && owner_username == target.owner_username;
                 let enriched_ctrl_cands =
                     merge_candidates(controller_candidates, ctrl_udp.as_deref());
 
@@ -614,6 +617,7 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                     controller_public_key,
                     controller_candidates: enriched_ctrl_cands,
                     force_relay,
+                    same_owner,
                 });
             }
             SignalMessage::ConnectResp {

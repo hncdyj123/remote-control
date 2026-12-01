@@ -20,7 +20,7 @@ use crate::file_transfer::{
     default_download_dir, format_file_size, list_directory, parent_directory, TransferDirection,
     TransferStatus,
 };
-use crate::net::{LinkMode, SharedAppState, UiCommand};
+use crate::net::{AccountDeviceItem, LinkMode, SharedAppState, UiCommand};
 use crate::protocol::{PeerMessage, RemoteFileEntry};
 use crate::tray_win::{
     apply_windows_dark_mode, apply_windows_fluent_frame, find_current_thread_main_hwnd,
@@ -143,6 +143,7 @@ enum HistoryFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectedDeviceItem {
     LocalSelf,
+    AccountDevice(String),
     Partner(String),
 }
 
@@ -184,6 +185,8 @@ pub struct RemoteControlApp {
 
     editing_partner_alias: Option<(String, String)>,
     editing_partner_code: Option<(String, String)>,
+    editing_account_remark: Option<(String, String)>,
+    account_connect_code: String,
 
     history_filter: HistoryFilter,
 
@@ -311,6 +314,8 @@ impl RemoteControlApp {
             new_dev_code: String::new(),
             editing_partner_alias: None,
             editing_partner_code: None,
+            editing_account_remark: None,
+            account_connect_code: String::new(),
             history_filter: HistoryFilter::All,
             server_host_edit: server_host,
             http_port_edit: http_port,
@@ -1559,9 +1564,13 @@ impl RemoteControlApp {
 
     // ==================== Tab 2: 设备列表 (1:1 Screenshot 1 Layout) ====================
     fn render_device_list_view(&mut self, ui: &mut Ui, p: ThemePalette) {
-        let (cfg_snap, online_map) = {
+        let (cfg_snap, online_map, account_devices) = {
             let st = self.shared.lock().unwrap();
-            (st.config.clone(), st.online_peers.clone())
+            (
+                st.config.clone(),
+                st.online_peers.clone(),
+                st.account_devices.clone(),
+            )
         };
 
         let avail_h = ui.available_height();
@@ -1602,10 +1611,11 @@ impl RemoteControlApp {
                                         );
                                     });
 
-                                if circle_icon_btn(ui, IconBtnKind::Refresh, "刷新在线状态", p)
+                                if circle_icon_btn(ui, IconBtnKind::Refresh, "刷新设备与在线状态", p)
                                     .clicked()
                                 {
                                     let _ = self.cmd_tx.send(UiCommand::RefreshOnlinePeers);
+                                    let _ = self.cmd_tx.send(UiCommand::RefreshAccountDevices);
                                 }
                                 if circle_icon_btn(ui, IconBtnKind::Plus, "添加伙伴设备", p)
                                     .clicked()
@@ -1692,10 +1702,25 @@ impl RemoteControlApp {
 
                                     ui.add_space(10.0);
 
-                                    // Group 2: 我的设备
+                                    // Group 2: 我的设备（本机 + 同账号下所有其他设备）
+                                    let filtered_account_others: Vec<&AccountDeviceItem> =
+                                        account_devices
+                                            .iter()
+                                            .filter(|d| {
+                                                d.device_id != cfg_snap.device_id
+                                                    && (kw.is_empty()
+                                                        || d.device_id.contains(&kw)
+                                                        || d.device_name
+                                                            .to_lowercase()
+                                                            .contains(&kw)
+                                                        || d.remark.to_lowercase().contains(&kw))
+                                            })
+                                            .collect();
+                                    let my_total = 1 + filtered_account_others.len();
                                     let grp2 = format!(
-                                        "{}  我的设备 (1)",
-                                        if self.group_my_devices_open { "▾" } else { "▸" }
+                                        "{}  我的设备 ({})",
+                                        if self.group_my_devices_open { "▾" } else { "▸" },
+                                        my_total
                                     );
                                     if ui
                                         .add(
@@ -1726,6 +1751,60 @@ impl RemoteControlApp {
                                         .clicked()
                                         {
                                             self.selected_device = SelectedDeviceItem::LocalSelf;
+                                        }
+                                        ui.add_space(2.0);
+
+                                        for dev in &filtered_account_others {
+                                            let is_sel = self.selected_device
+                                                == SelectedDeviceItem::AccountDevice(
+                                                    dev.device_id.clone(),
+                                                );
+                                            let label = if dev.remark.is_empty() {
+                                                dev.device_name.clone()
+                                            } else {
+                                                format!("{} ({})", dev.device_name, dev.remark)
+                                            };
+                                            let badge = if !dev.enabled {
+                                                Some("已封禁")
+                                            } else {
+                                                None
+                                            };
+                                            let resp = device_tree_row(
+                                                ui,
+                                                &label,
+                                                badge,
+                                                dev.online && dev.enabled,
+                                                is_sel,
+                                                p,
+                                            );
+                                            if resp.clicked() {
+                                                self.selected_device =
+                                                    SelectedDeviceItem::AccountDevice(
+                                                        dev.device_id.clone(),
+                                                    );
+                                                self.editing_account_remark = None;
+                                                self.account_connect_code = cfg_snap
+                                                    .saved_devices
+                                                    .iter()
+                                                    .find(|s| s.device_id == dev.device_id)
+                                                    .map(|s| s.saved_code.clone())
+                                                    .unwrap_or_default();
+                                            }
+                                            if resp.double_clicked() && dev.online && dev.enabled {
+                                                let saved_code = cfg_snap
+                                                    .saved_devices
+                                                    .iter()
+                                                    .find(|s| s.device_id == dev.device_id)
+                                                    .map(|s| s.saved_code.clone())
+                                                    .unwrap_or_default();
+                                                let _ = self.cmd_tx.send(
+                                                    UiCommand::StartRemoteControl {
+                                                        target_id: dev.device_id.clone(),
+                                                        raw_code: saved_code,
+                                                    },
+                                                );
+                                            }
+                                            ui.add_space(2.0);
                                         }
                                     }
                                 });
@@ -1760,6 +1839,14 @@ impl RemoteControlApp {
                                     SelectedDeviceItem::LocalSelf => {
                                         self.render_local_device_inspector(ui, &cfg_snap, p)
                                     }
+                                    SelectedDeviceItem::AccountDevice(did) => self
+                                        .render_account_device_inspector(
+                                            ui,
+                                            &did,
+                                            &account_devices,
+                                            &cfg_snap,
+                                            p,
+                                        ),
                                     SelectedDeviceItem::Partner(pid) => self
                                         .render_partner_device_inspector(
                                             ui,
@@ -1856,11 +1943,16 @@ impl RemoteControlApp {
             });
         });
         if let Some(new_remark) = commit_remark {
+            let dev_id = cfg_snap.device_id.clone();
             let mut st = self.shared.lock().unwrap();
-            st.config.remark = new_remark;
+            st.config.remark = new_remark.clone();
             let saved = st.config.clone();
             drop(st);
             self.save_current_config(&saved);
+            let _ = self.cmd_tx.send(UiCommand::UpdateAccountDeviceRemark {
+                device_id: dev_id,
+                remark: new_remark,
+            });
             self.editing_local_remark = None;
         }
         ui.add_space(12.0);
@@ -1961,6 +2053,39 @@ impl RemoteControlApp {
         });
         ui.add_space(12.0);
 
+        // Row: 同账号免密直连（方案 B 开关）
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("同账号免密直连")
+                    .size(13.0)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let txt = if cfg_snap.allow_same_owner_direct_connect {
+                    "已开启"
+                } else {
+                    "已关闭"
+                };
+                if link_btn(ui, txt, p.accent)
+                    .on_hover_text("开启后，同一登录账号下的其他设备可直接发起远控，无需输入验证码")
+                    .clicked()
+                {
+                    let next = !cfg_snap.allow_same_owner_direct_connect;
+                    let mut st = self.shared.lock().unwrap();
+                    st.config.allow_same_owner_direct_connect = next;
+                    let saved = st.config.clone();
+                    st.push_toast(if next {
+                        "已开启同账号设备免密直连"
+                    } else {
+                        "已关闭同账号免密直连（需验证码连接）"
+                    });
+                    drop(st);
+                    self.save_current_config(&saved);
+                }
+            });
+        });
+        ui.add_space(12.0);
+
         // Row: 开机自启动
         ui.horizontal(|ui| {
             ui.label(RichText::new("开机自启动").size(13.0).color(p.text_secondary));
@@ -2019,6 +2144,182 @@ impl RemoteControlApp {
                 );
             });
         });
+    }
+
+    fn render_account_device_inspector(
+        &mut self,
+        ui: &mut Ui,
+        device_id: &str,
+        account_devices: &[AccountDeviceItem],
+        _cfg_snap: &AppConfig,
+        p: ThemePalette,
+    ) {
+        let Some(dev) = account_devices.iter().find(|d| d.device_id == device_id) else {
+            self.selected_device = SelectedDeviceItem::LocalSelf;
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("同账号设备")
+                    .size(14.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !dev.enabled {
+                    status_pill(ui, "已封禁", p.danger, p.danger_bg);
+                } else if dev.online {
+                    status_pill(ui, "在线", p.ok, p.ok_bg);
+                } else {
+                    status_pill(ui, "离线", p.text_muted, p.hover_bg);
+                }
+            });
+        });
+        ui.add_space(16.0);
+
+        // Row: 设备名
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("设备名").size(13.0).color(p.text_secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(&dev.device_name)
+                        .size(13.0)
+                        .color(p.text_primary),
+                );
+            });
+        });
+        ui.add_space(12.0);
+
+        // Row: 识别码
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("识别码").size(13.0).color(p.text_secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fmt_id = AppConfig::format_device_id(&dev.device_id);
+                if flat_icon_btn(ui, IconBtnKind::Copy, "复制识别码", p).clicked() {
+                    ui.ctx().copy_text(fmt_id.clone());
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .push_toast("已复制设备识别码到剪贴板");
+                }
+                ui.label(RichText::new(fmt_id).size(13.0).color(p.text_primary));
+            });
+        });
+        ui.add_space(12.0);
+
+        // Row: 系统
+        if !dev.os_name.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("系统").size(13.0).color(p.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(&dev.os_name)
+                            .size(13.0)
+                            .color(p.text_primary),
+                    );
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        // Row: 备注（支持直接修改并同步至服务端）
+        let mut commit_remark: Option<String> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("备注").size(13.0).color(p.text_secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let is_editing = self
+                    .editing_account_remark
+                    .as_ref()
+                    .map(|(id, _)| id == device_id)
+                    .unwrap_or(false);
+                if is_editing {
+                    if let Some((_, buf)) = &mut self.editing_account_remark {
+                        if link_btn(ui, "保存", p.accent).clicked() {
+                            commit_remark = Some(buf.trim().to_string());
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(buf)
+                                .desired_width(136.0)
+                                .margin(Margin::symmetric(6.0, 3.0)),
+                        );
+                    }
+                } else {
+                    if flat_icon_btn(ui, IconBtnKind::Edit, "修改设备备注", p).clicked() {
+                        self.editing_account_remark =
+                            Some((device_id.to_string(), dev.remark.clone()));
+                    }
+                    let txt = if dev.remark.is_empty() {
+                        "设置备注"
+                    } else {
+                        &dev.remark
+                    };
+                    ui.label(RichText::new(txt).size(13.0).color(p.text_muted));
+                }
+            });
+        });
+        if let Some(new_rm) = commit_remark {
+            let _ = self.cmd_tx.send(UiCommand::UpdateAccountDeviceRemark {
+                device_id: device_id.to_string(),
+                remark: new_rm,
+            });
+            self.editing_account_remark = None;
+        }
+
+        ui.add_space(24.0);
+        ui.label(
+            RichText::new("快速连接")
+                .size(14.5)
+                .strong()
+                .color(p.text_primary),
+        );
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("若对方已开启「同账号免密直连」，可留空验证码直接连接")
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.account_connect_code)
+                .password(true)
+                .hint_text("验证码（开启同账号免密可留空）")
+                .desired_width(ui.available_width())
+                .margin(Margin::symmetric(10.0, 7.0)),
+        );
+        ui.add_space(12.0);
+
+        let can_connect = dev.online && dev.enabled;
+        ui.add_enabled_ui(can_connect, |ui| {
+            if primary_btn(
+                ui,
+                if can_connect {
+                    "发起远程控制"
+                } else {
+                    "设备当前不可连接"
+                },
+                Vec2::new(ui.available_width(), 36.0),
+                p,
+            )
+            .clicked()
+            {
+                let _ = self.cmd_tx.send(UiCommand::StartRemoteControl {
+                    target_id: dev.device_id.clone(),
+                    raw_code: self.account_connect_code.trim().to_string(),
+                });
+            }
+        });
+
+        ui.add_space(14.0);
+        if secondary_btn(ui, "解绑该设备", Vec2::new(ui.available_width(), 32.0), p)
+            .on_hover_text("从当前账号下解绑并移除该设备记录")
+            .clicked()
+        {
+            let _ = self.cmd_tx.send(UiCommand::UnbindAccountDevice {
+                device_id: dev.device_id.clone(),
+            });
+            self.selected_device = SelectedDeviceItem::LocalSelf;
+        }
     }
 
     fn render_partner_device_inspector(
@@ -2449,6 +2750,35 @@ impl RemoteControlApp {
                             if has_perm { p.ok } else { p.text_muted },
                             if has_perm { p.ok_bg } else { p.hover_bg },
                         );
+                    },
+                );
+
+                ui.add_space(8.0);
+                // 6.5. Same-account direct connect (Plan B toggle)
+                let mut same_owner_direct = self
+                    .shared
+                    .lock()
+                    .unwrap()
+                    .config
+                    .allow_same_owner_direct_connect;
+                setting_row(
+                    ui,
+                    "允许同账号设备免密直连",
+                    "开启后，同一登录账号下的其他设备可直接发起远控（关闭则仍需输入验证码）",
+                    p,
+                    |ui| {
+                        if toggle_switch(ui, &mut same_owner_direct, p) {
+                            let mut st = self.shared.lock().unwrap();
+                            st.config.allow_same_owner_direct_connect = same_owner_direct;
+                            let saved = st.config.clone();
+                            st.push_toast(if same_owner_direct {
+                                "已开启同账号设备免密直连"
+                            } else {
+                                "已关闭同账号免密直连（需验证码连接）"
+                            });
+                            drop(st);
+                            self.save_current_config(&saved);
+                        }
                     },
                 );
 

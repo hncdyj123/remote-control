@@ -132,6 +132,11 @@ public class SignalFrameDTO {
     private Boolean forceRelay;
 
     /**
+     * 是否为同一账号下设备发起的连接（由服务端可信注入）.
+     */
+    private Boolean sameOwner;
+
+    /**
      * 被控端是否接受连接.
      */
     private Boolean accepted;

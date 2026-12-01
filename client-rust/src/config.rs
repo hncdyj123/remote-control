@@ -150,6 +150,8 @@ pub struct AppConfig {
     pub auth_token: String,
     #[serde(default)]
     pub auth_token_expires_at: u64,
+    #[serde(default)]
+    pub allow_same_owner_direct_connect: bool,
     pub p2p_timeout_ms: u64,
     pub force_relay: bool,
     pub quality_preset: ImageQualityPreset,
@@ -355,6 +357,7 @@ impl Default for AppConfig {
             auth_username: String::new(),
             auth_token: String::new(),
             auth_token_expires_at: 0,
+            allow_same_owner_direct_connect: false,
             p2p_timeout_ms: 2800,
             force_relay: false,
             quality_preset: ImageQualityPreset::Balanced,

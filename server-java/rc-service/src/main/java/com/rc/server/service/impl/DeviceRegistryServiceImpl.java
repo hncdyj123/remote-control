@@ -111,6 +111,13 @@ public class DeviceRegistryServiceImpl implements DeviceRegistryService {
     }
 
     @Override
+    public String getOwnerUsername(String rawDeviceId) {
+        String normId = DeviceIdUtil.normalize(rawDeviceId);
+        OnlineDeviceNode node = deviceMap.get(normId);
+        return node == null ? null : node.ownerUsername;
+    }
+
+    @Override
     public void unregisterIfMatch(String normalizedId, long connSeq) {
         if (normalizedId == null || normalizedId.isEmpty()) {
             return;

@@ -70,6 +70,14 @@ public interface DeviceRegistryService {
     String getAuthToken(String rawDeviceId);
 
     /**
+     * 获取当前在线设备的归属用户名.
+     *
+     * @param rawDeviceId 设备识别码
+     * @return 归属用户名，不在线返回 null
+     */
+    String getOwnerUsername(String rawDeviceId);
+
+    /**
      * 按连接序号移除断开的设备.
      *
      * @param normalizedId 规范化识别码

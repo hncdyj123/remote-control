@@ -183,6 +183,8 @@ fn main() -> eframe::Result<()> {
         public_udp_addr: String::new(),
         local_udp_port: 0,
         online_peers: HashMap::new(),
+        account_devices: Vec::new(),
+        account_devices_loading: false,
         toast_message: None,
         connecting_hint: None,
         auth_loading: false,

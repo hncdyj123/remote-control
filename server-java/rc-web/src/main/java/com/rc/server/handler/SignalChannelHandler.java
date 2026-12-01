@@ -49,6 +49,7 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
     private final long connSeq;
 
     private String registeredDeviceId;
+    private String ownerUsername;
     private String remoteIp;
 
     /**
@@ -164,6 +165,7 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
                     outFrame -> sendFrame(ch, outFrame),
                     ch::close);
             this.registeredDeviceId = normId;
+            this.ownerUsername = claims.getUsername();
             if (ctx.pipeline().get(NettyGatewayBootstrap.IDLE_HANDLER_NAME) != null) {
                 ctx.pipeline().replace(
                         NettyGatewayBootstrap.IDLE_HANDLER_NAME,
@@ -209,6 +211,10 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
         String ctrlPubUdp = deviceRegistryService.getPublicUdpAddr(fromNorm);
         List<String> enrichedCtrlCands = DeviceIdUtil.mergeCandidates(frame.getControllerCandidates(), ctrlPubUdp);
         boolean forceRelayFlag = Boolean.TRUE.equals(frame.getForceRelay());
+        String targetOwner = deviceRegistryService.getOwnerUsername(targetNorm);
+        boolean sameOwnerFlag = ownerUsername != null
+                && !ownerUsername.isEmpty()
+                && ownerUsername.equals(targetOwner);
 
         DeviceSessionDTO sessionDTO = DeviceSessionDTO.builder()
                 .sessionId(frame.getSessionId())
@@ -230,6 +236,7 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
                 .controllerPublicKey(frame.getControllerPublicKey())
                 .controllerCandidates(enrichedCtrlCands)
                 .forceRelay(forceRelayFlag)
+                .sameOwner(sameOwnerFlag)
                 .build();
 
         boolean delivered = deviceRegistryService.sendToDevice(targetNorm, forwardReq);

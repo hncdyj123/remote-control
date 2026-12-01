@@ -86,6 +86,8 @@ pub enum SignalMessage {
         controller_candidates: Vec<String>,
         #[serde(rename = "forceRelay", default)]
         force_relay: bool,
+        #[serde(rename = "sameOwner", default)]
+        same_owner: bool,
     },
     #[serde(rename = "CONNECT_RESP")]
     ConnectResp {

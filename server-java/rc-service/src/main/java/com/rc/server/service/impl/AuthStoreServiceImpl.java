@@ -543,6 +543,74 @@ public class AuthStoreServiceImpl implements AuthStoreService {
     }
 
     @Override
+    public List<AdminDeviceVO> listUserDevices(String username, Map<String, OnlineDeviceVO> onlineMap) {
+        String owner = username == null ? "" : username.trim();
+        rwLock.readLock().lock();
+        try {
+            List<AdminDeviceVO> list = new ArrayList<>();
+            for (DeviceRecordDTO rec : store.getDevices().values()) {
+                if (owner.equals(rec.getOwnerUsername())) {
+                    OnlineDeviceVO online = onlineMap == null ? null : onlineMap.get(rec.getDeviceId());
+                    list.add(toAdminDeviceVo(rec, online));
+                }
+            }
+            list.sort((a, b) -> {
+                int onlineCmp = Boolean.compare(
+                        Boolean.TRUE.equals(b.getOnline()), Boolean.TRUE.equals(a.getOnline()));
+                if (onlineCmp != 0) {
+                    return onlineCmp;
+                }
+                return Long.compare(safeLong(b.getLastSeenMs()), safeLong(a.getLastSeenMs()));
+            });
+            return list;
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    @Override
+    public AdminDeviceVO updateUserDeviceRemark(String username, String deviceId, String remark) {
+        String owner = username == null ? "" : username.trim();
+        String normId = DeviceIdUtil.normalize(deviceId);
+        rwLock.writeLock().lock();
+        try {
+            DeviceRecordDTO rec = store.getDevices().get(normId);
+            if (rec == null) {
+                throw new ServiceException(SignalConstant.HTTP_BAD_REQUEST, "设备不存在: " + normId);
+            }
+            if (!owner.equals(rec.getOwnerUsername())) {
+                throw new ServiceException(SignalConstant.HTTP_FORBIDDEN, "只能修改自己名下设备的备注");
+            }
+            rec.setRemark(remark == null ? "" : remark.trim());
+            persistLocked();
+            return toAdminDeviceVo(rec, null);
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
+    public boolean unbindUserDevice(String username, String deviceId) {
+        String owner = username == null ? "" : username.trim();
+        String normId = DeviceIdUtil.normalize(deviceId);
+        rwLock.writeLock().lock();
+        try {
+            DeviceRecordDTO rec = store.getDevices().get(normId);
+            if (rec == null) {
+                throw new ServiceException(SignalConstant.HTTP_BAD_REQUEST, "设备不存在: " + normId);
+            }
+            if (!owner.equals(rec.getOwnerUsername())) {
+                throw new ServiceException(SignalConstant.HTTP_FORBIDDEN, "只能解绑自己名下的设备");
+            }
+            store.getDevices().remove(normId);
+            persistLocked();
+            return true;
+        } finally {
+            rwLock.writeLock().unlock();
+        }
+    }
+
+    @Override
     public boolean isIpBanned(String ip) {
         if (blankText(ip)) {
             return false;

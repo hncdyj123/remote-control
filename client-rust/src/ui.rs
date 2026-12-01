@@ -14,7 +14,8 @@ use crate::config::{
     AppConfig, CloseBehavior, ImageQualityPreset, SavedDevice, StorageManager, ThemeMode,
 };
 use crate::desktop_win::{
-    desktop_work_area, egui_key_to_win_vk, get_autostart_enabled, set_autostart_enabled,
+    desktop_work_area, egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba,
+    set_autostart_enabled,
 };
 use crate::file_transfer::{
     default_download_dir, format_file_size, list_directory, parent_directory, TransferDirection,
@@ -215,6 +216,7 @@ pub struct RemoteControlApp {
     fm_local_selected: std::collections::HashSet<String>,
     fm_remote_selected: std::collections::HashSet<String>,
     fm_remote_initialized: bool,
+    fm_icon_cache: HashMap<String, Option<TextureHandle>>,
     last_pointer_sent: Instant,
     last_pointer_norm: (f32, f32),
 }
@@ -341,6 +343,7 @@ impl RemoteControlApp {
             fm_local_selected: std::collections::HashSet::new(),
             fm_remote_selected: std::collections::HashSet::new(),
             fm_remote_initialized: false,
+            fm_icon_cache: HashMap::new(),
             last_pointer_sent: Instant::now(),
             last_pointer_norm: (-1.0, -1.0),
         }
@@ -4736,6 +4739,32 @@ impl RemoteControlApp {
             return;
         }
 
+        // Pre-warm icon cache for visible local & remote entries using native Windows Shell icons
+        let mut icon_keys_needed: Vec<(String, bool, bool, String)> = Vec::new();
+        for entry in self
+            .fm_local_entries
+            .iter()
+            .chain(fm_state.remote_entries.iter())
+        {
+            let (key, is_drive, is_dir, ext) = file_entry_icon_key(entry);
+            if !self.fm_icon_cache.contains_key(&key) {
+                icon_keys_needed.push((key, is_drive, is_dir, ext));
+            }
+        }
+        for (key, is_drive, is_dir, ext) in icon_keys_needed {
+            if self.fm_icon_cache.contains_key(&key) {
+                continue;
+            }
+            let tex = load_windows_shell_icon_rgba(is_drive, is_dir, &ext).map(|(w, h, rgba)| {
+                ctx.load_texture(
+                    format!("fm_shell_icon_{key}"),
+                    egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+                    TextureOptions::LINEAR,
+                )
+            });
+            self.fm_icon_cache.insert(key, tex);
+        }
+
         let title = format!(
             "文件传输 - {} ({})",
             peer_name,
@@ -5013,70 +5042,39 @@ impl RemoteControlApp {
                                             .id_salt("fm_local_scroll")
                                             .show(ui, |ui| {
                                                 for entry in &self.fm_local_entries {
-                                                    ui.horizontal(|ui| {
-                                                        if !entry.is_dir {
-                                                            let mut checked = self
-                                                                .fm_local_selected
-                                                                .contains(&entry.path);
-                                                            if ui.checkbox(&mut checked, "").changed()
-                                                            {
-                                                                if checked {
-                                                                    self.fm_local_selected
-                                                                        .insert(entry.path.clone());
-                                                                } else {
-                                                                    self.fm_local_selected
-                                                                        .remove(&entry.path);
-                                                                }
-                                                            }
-                                                        } else {
-                                                            ui.add_space(22.0);
-                                                        }
-                                                        let tag = if entry.is_dir {
-                                                            "[目录]"
-                                                        } else {
-                                                            "[文件]"
-                                                        };
-                                                        let resp = ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{tag} {}",
-                                                                    truncate_text(&entry.name, 30)
-                                                                ))
-                                                                .size(12.0)
-                                                                .color(if entry.is_dir {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.text_primary
-                                                                }),
-                                                            )
-                                                            .sense(Sense::click()),
+                                                    let (key, _, _, _) = file_entry_icon_key(entry);
+                                                    let icon_tex = self
+                                                        .fm_icon_cache
+                                                        .get(&key)
+                                                        .and_then(|o| o.as_ref());
+                                                    let mut checked = self
+                                                        .fm_local_selected
+                                                        .contains(&entry.path);
+                                                    let (toggled, double_clicked) =
+                                                        render_file_explorer_row(
+                                                            ui,
+                                                            entry,
+                                                            icon_tex,
+                                                            &mut checked,
+                                                            p,
                                                         );
-                                                        if resp.double_clicked() {
-                                                            if entry.is_dir {
-                                                                navigate_local =
-                                                                    Some(entry.path.clone());
-                                                            } else {
-                                                                upload_list
-                                                                    .push(entry.path.clone());
-                                                            }
+                                                    if toggled {
+                                                        if checked {
+                                                            self.fm_local_selected
+                                                                .insert(entry.path.clone());
+                                                        } else {
+                                                            self.fm_local_selected
+                                                                .remove(&entry.path);
                                                         }
-                                                        if !entry.is_dir {
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            format_file_size(
-                                                                                entry.size,
-                                                                            ),
-                                                                        )
-                                                                        .size(11.0)
-                                                                        .color(p.text_muted),
-                                                                    );
-                                                                },
-                                                            );
+                                                    }
+                                                    if double_clicked {
+                                                        if entry.is_dir {
+                                                            navigate_local =
+                                                                Some(entry.path.clone());
+                                                        } else {
+                                                            upload_list.push(entry.path.clone());
                                                         }
-                                                    });
+                                                    }
                                                 }
                                             });
                                     });
@@ -5163,70 +5161,39 @@ impl RemoteControlApp {
                                             .id_salt("fm_remote_scroll")
                                             .show(ui, |ui| {
                                                 for entry in &fm_state.remote_entries {
-                                                    ui.horizontal(|ui| {
-                                                        if !entry.is_dir {
-                                                            let mut checked = self
-                                                                .fm_remote_selected
-                                                                .contains(&entry.path);
-                                                            if ui.checkbox(&mut checked, "").changed()
-                                                            {
-                                                                if checked {
-                                                                    self.fm_remote_selected
-                                                                        .insert(entry.path.clone());
-                                                                } else {
-                                                                    self.fm_remote_selected
-                                                                        .remove(&entry.path);
-                                                                }
-                                                            }
-                                                        } else {
-                                                            ui.add_space(22.0);
-                                                        }
-                                                        let tag = if entry.is_dir {
-                                                            "[目录]"
-                                                        } else {
-                                                            "[文件]"
-                                                        };
-                                                        let resp = ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "{tag} {}",
-                                                                    truncate_text(&entry.name, 30)
-                                                                ))
-                                                                .size(12.0)
-                                                                .color(if entry.is_dir {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.text_primary
-                                                                }),
-                                                            )
-                                                            .sense(Sense::click()),
+                                                    let (key, _, _, _) = file_entry_icon_key(entry);
+                                                    let icon_tex = self
+                                                        .fm_icon_cache
+                                                        .get(&key)
+                                                        .and_then(|o| o.as_ref());
+                                                    let mut checked = self
+                                                        .fm_remote_selected
+                                                        .contains(&entry.path);
+                                                    let (toggled, double_clicked) =
+                                                        render_file_explorer_row(
+                                                            ui,
+                                                            entry,
+                                                            icon_tex,
+                                                            &mut checked,
+                                                            p,
                                                         );
-                                                        if resp.double_clicked() {
-                                                            if entry.is_dir {
-                                                                navigate_remote =
-                                                                    Some(entry.path.clone());
-                                                            } else {
-                                                                download_list
-                                                                    .push(entry.path.clone());
-                                                            }
+                                                    if toggled {
+                                                        if checked {
+                                                            self.fm_remote_selected
+                                                                .insert(entry.path.clone());
+                                                        } else {
+                                                            self.fm_remote_selected
+                                                                .remove(&entry.path);
                                                         }
-                                                        if !entry.is_dir {
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            format_file_size(
-                                                                                entry.size,
-                                                                            ),
-                                                                        )
-                                                                        .size(11.0)
-                                                                        .color(p.text_muted),
-                                                                    );
-                                                                },
-                                                            );
+                                                    }
+                                                    if double_clicked {
+                                                        if entry.is_dir {
+                                                            navigate_remote =
+                                                                Some(entry.path.clone());
+                                                        } else {
+                                                            download_list.push(entry.path.clone());
                                                         }
-                                                    });
+                                                    }
                                                 }
                                             });
                                     });
@@ -5234,6 +5201,11 @@ impl RemoteControlApp {
                         );
                     });
                 });
+
+            // Force standard arrow cursor across the entire file transfer window (no I-beam/hand flicker)
+            vctx.output_mut(|o| {
+                o.cursor_icon = egui::CursorIcon::Default;
+            });
         });
 
         if close_fm {
@@ -5910,4 +5882,132 @@ fn draw_chevron_arrow(painter: &egui::Painter, c: Pos2, pointing_right: bool, co
             st,
         );
     }
+}
+
+fn file_entry_icon_key(entry: &RemoteFileEntry) -> (String, bool, bool, String) {
+    let is_drive =
+        entry.is_dir && entry.path.len() <= 3 && entry.path.ends_with(":\\");
+    if is_drive {
+        return ("__drive__".to_string(), true, true, String::new());
+    }
+    if entry.is_dir {
+        return ("__dir__".to_string(), false, true, String::new());
+    }
+    let ext = std::path::Path::new(&entry.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if ext.is_empty() {
+        ("__file__".to_string(), false, false, String::new())
+    } else {
+        (ext.clone(), false, false, ext)
+    }
+}
+
+fn draw_fallback_file_icon(painter: &egui::Painter, rect: Rect, is_dir: bool, p: ThemePalette) {
+    if is_dir {
+        let folder_col = Color32::from_rgb(245, 194, 66);
+        let tab = Rect::from_min_max(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 2.0),
+            Pos2::new(rect.min.x + 7.5, rect.min.y + 5.0),
+        );
+        let body = Rect::from_min_max(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 4.0),
+            Pos2::new(rect.max.x - 1.0, rect.max.y - 2.0),
+        );
+        painter.rect_filled(tab, Rounding::same(1.5), folder_col);
+        painter.rect_filled(body, Rounding::same(2.0), folder_col);
+    } else {
+        let doc = Rect::from_min_max(
+            Pos2::new(rect.min.x + 2.5, rect.min.y + 1.0),
+            Pos2::new(rect.max.x - 2.5, rect.max.y - 1.0),
+        );
+        painter.rect_filled(doc, Rounding::same(1.5), p.canvas_bg);
+        painter.rect_stroke(doc, Rounding::same(1.5), Stroke::new(1.0_f32, p.text_muted));
+    }
+}
+
+/// 文件传输列表行：使用原生 Windows Shell 文件夹/文件小图标，悬停高亮但绝不改变鼠标指针形状。
+/// 返回 (checkbox_changed, double_clicked)
+fn render_file_explorer_row(
+    ui: &mut Ui,
+    entry: &RemoteFileEntry,
+    icon_tex: Option<&TextureHandle>,
+    checked: &mut bool,
+    p: ThemePalette,
+) -> (bool, bool) {
+    let mut toggled = false;
+    let mut double_clicked = false;
+    let row_h = 24.0;
+    let total_w = ui.available_width().max(180.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        if !entry.is_dir {
+            if ui.checkbox(checked, "").changed() {
+                toggled = true;
+            }
+        } else {
+            ui.add_space(22.0);
+        }
+
+        let content_w = (total_w - 28.0).max(120.0);
+        let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(content_w, row_h), Sense::click());
+
+        if resp.hovered() || (!entry.is_dir && *checked) {
+            let bg = if !entry.is_dir && *checked {
+                p.accent_tint
+            } else {
+                p.hover_bg
+            };
+            ui.painter().rect_filled(row_rect, Rounding::same(4.0), bg);
+        }
+
+        // 16x16 native Windows Shell icon (or crisp vector fallback)
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(row_rect.min.x + 4.0, row_rect.center().y - 8.0),
+            Vec2::splat(16.0),
+        );
+        if let Some(tex) = icon_tex {
+            ui.painter().image(
+                tex.id(),
+                icon_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            draw_fallback_file_icon(ui.painter(), icon_rect, entry.is_dir, p);
+        }
+
+        // File or folder name
+        let text_x = icon_rect.max.x + 7.0;
+        let max_chars = if entry.is_dir { 34 } else { 26 };
+        let display_name = truncate_text(&entry.name, max_chars);
+        ui.painter().text(
+            Pos2::new(text_x, row_rect.center().y),
+            Align2::LEFT_CENTER,
+            display_name,
+            FontId::proportional(12.0),
+            p.text_primary,
+        );
+
+        // Right-aligned file size
+        if !entry.is_dir {
+            ui.painter().text(
+                Pos2::new(row_rect.max.x - 6.0, row_rect.center().y),
+                Align2::RIGHT_CENTER,
+                format_file_size(entry.size),
+                FontId::proportional(11.0),
+                p.text_muted,
+            );
+        }
+
+        if resp.double_clicked() {
+            double_clicked = true;
+        }
+    });
+
+    (toggled, double_clicked)
 }

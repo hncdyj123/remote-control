@@ -915,6 +915,184 @@ pub fn egui_key_to_win_vk(key: Key) -> Option<u16> {
     Some(vk)
 }
 
+/// 从 Windows Shell 获取原生文件/文件夹/盘符小图标（16x16 RGBA8），
+/// 支持按扩展名虚拟查询（无需文件存在于本机，远程被控端文件也能显示原生图标）。
+#[cfg(windows)]
+pub fn load_windows_shell_icon_rgba(
+    is_drive: bool,
+    is_dir: bool,
+    ext_with_dot: &str,
+) -> Option<(usize, usize, Vec<u8>)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DestroyIcon, DrawIconEx, DI_NORMAL, HICON,
+    };
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ShFileInfoW {
+        hIcon: HICON,
+        iIcon: i32,
+        dwAttributes: u32,
+        szDisplayName: [u16; 260],
+        szTypeName: [u16; 80],
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFileInfoW(
+            psz_path: *const u16,
+            dw_file_attributes: u32,
+            psfi: *mut ShFileInfoW,
+            cb_file_info: u32,
+            u_flags: u32,
+        ) -> usize;
+    }
+
+    const SHGFI_ICON: u32 = 0x0000_0100;
+    const SHGFI_SMALLICON: u32 = 0x0000_0001;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_DIRECTORY_CONST: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_NORMAL_CONST: u32 = 0x0000_0080;
+    const ICON_SIZE: i32 = 16;
+
+    let (query_str, file_attrs, flags) = if is_drive {
+        (
+            "C:\\".to_string(),
+            FILE_ATTRIBUTE_DIRECTORY_CONST,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        )
+    } else if is_dir {
+        (
+            "folder".to_string(),
+            FILE_ATTRIBUTE_DIRECTORY_CONST,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    } else {
+        let name = if ext_with_dot.is_empty() {
+            "file".to_string()
+        } else {
+            format!("file{ext_with_dot}")
+        };
+        (
+            name,
+            FILE_ATTRIBUTE_NORMAL_CONST,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+
+    let wide: Vec<u16> = OsStr::new(&query_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let mut sfi: ShFileInfoW = std::mem::zeroed();
+        let ret = SHGetFileInfoW(
+            wide.as_ptr(),
+            file_attrs,
+            &mut sfi,
+            std::mem::size_of::<ShFileInfoW>() as u32,
+            flags,
+        );
+        if ret == 0 || sfi.hIcon.is_null() {
+            return None;
+        }
+
+        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            DestroyIcon(sfi.hIcon);
+            return None;
+        }
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = ICON_SIZE;
+        bmi.bmiHeader.biHeight = -ICON_SIZE; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(
+            hdc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbm.is_null() || bits.is_null() {
+            DeleteDC(hdc);
+            DestroyIcon(sfi.hIcon);
+            return None;
+        }
+
+        let pixel_count = (ICON_SIZE * ICON_SIZE) as usize;
+        std::ptr::write_bytes(bits as *mut u8, 0, pixel_count * 4);
+        let old_obj = SelectObject(hdc, hbm as _);
+        let drawn = DrawIconEx(
+            hdc,
+            0,
+            0,
+            sfi.hIcon,
+            ICON_SIZE,
+            ICON_SIZE,
+            0,
+            std::ptr::null_mut(),
+            DI_NORMAL,
+        );
+
+        let bgra = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+        let mut rgba = vec![0u8; pixel_count * 4];
+        let mut any_alpha = false;
+        for i in 0..pixel_count {
+            let b = bgra[i * 4];
+            let g = bgra[i * 4 + 1];
+            let r = bgra[i * 4 + 2];
+            let a = bgra[i * 4 + 3];
+            if a > 0 {
+                any_alpha = true;
+            }
+            rgba[i * 4] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = a;
+        }
+        if !any_alpha {
+            for i in 0..pixel_count {
+                if rgba[i * 4] != 0 || rgba[i * 4 + 1] != 0 || rgba[i * 4 + 2] != 0 {
+                    rgba[i * 4 + 3] = 255;
+                }
+            }
+        }
+
+        SelectObject(hdc, old_obj);
+        DeleteObject(hbm as _);
+        DeleteDC(hdc);
+        DestroyIcon(sfi.hIcon);
+
+        if drawn == 0 {
+            return None;
+        }
+        Some((ICON_SIZE as usize, ICON_SIZE as usize, rgba))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn load_windows_shell_icon_rgba(
+    _is_drive: bool,
+    _is_dir: bool,
+    _ext_with_dot: &str,
+) -> Option<(usize, usize, Vec<u8>)> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

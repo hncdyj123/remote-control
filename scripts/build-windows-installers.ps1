@@ -247,13 +247,18 @@ if ($Format -eq "all" -or $Format -eq "msi") {
         (Join-Path $InstallerDir "rc-client.wxs")
     if ($LASTEXITCODE -ne 0) { throw "WiX candle.exe failed" }
 
-    & $light `
-        -nologo `
-        -ext WixUIExtension `
-        -ext WixUtilExtension `
-        -spdb `
-        -out $msiOut `
-        $wixObj
+    $lightArgs = @(
+        "-nologo",
+        "-ext", "WixUIExtension",
+        "-ext", "WixUtilExtension",
+        "-spdb"
+    )
+    if ($env:GITHUB_ACTIONS -eq "true") {
+        $lightArgs += "-sval"
+    }
+    $lightArgs += @("-out", $msiOut, $wixObj)
+
+    & $light @lightArgs
     if ($LASTEXITCODE -ne 0) { throw "WiX light.exe failed" }
 }
 

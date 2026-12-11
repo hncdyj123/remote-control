@@ -1,0 +1,511 @@
+name: Release All Platforms
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows Desktop (.exe / .msi / Portable)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Inno Setup 6 and WiX Toolset v3 are available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # 1. Verify or install Inno Setup 6
+          $isccPaths = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $hasIscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue) -or ($isccPaths | Where-Object { Test-Path $_ })
+          if (-not $hasIscc) {
+            Write-Host "Installing Inno Setup 6 via Chocolatey..."
+            choco install innosetup -y --no-progress
+          }
+
+          # 2. Verify or fetch WiX Toolset v3.14 portable binaries (candle.exe / light.exe)
+          $wixCandidates = @()
+          if ($env:WIX) {
+            $wixCandidates += $env:WIX
+            $wixCandidates += (Join-Path $env:WIX "bin")
+          }
+          $wixCandidates += @(
+            "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin",
+            "${env:ProgramFiles(x86)}\WiX Toolset v3.11\bin"
+          )
+          $wixDir = $wixCandidates | Where-Object {
+            $_ -and (Test-Path (Join-Path $_ "candle.exe")) -and (Test-Path (Join-Path $_ "light.exe"))
+          } | Select-Object -First 1
+
+          if (-not $wixDir) {
+            Write-Host "Downloading WiX Toolset v3.14 binaries..."
+            $wixZip = Join-Path $env:RUNNER_TEMP "wix314-binaries.zip"
+            $wixExtract = Join-Path $env:RUNNER_TEMP "wix314"
+            Invoke-WebRequest -Uri "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip" -OutFile $wixZip
+            Expand-Archive -Path $wixZip -DestinationPath $wixExtract -Force
+            $wixDir = $wixExtract
+          }
+          Write-Host "Using WiX v3 bin dir: $wixDir"
+          "WIX=$wixDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build Windows installers and portable binary
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-installers.ps1 -Format all
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/windows/*.exe
+            dist/windows/*.msi
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux-servers:
+    name: Build Linux Servers (Rust Musl Static & Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools for static Linux Rust build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Set up Rust toolchain & musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Set up Java 21 (Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build Rust static Linux server (x86_64-unknown-linux-musl)
+        working-directory: server-rust
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Build and verify Java Linux server (Spring Boot + Netty + PMD)
+        working-directory: server-java
+        run: |
+          mvn -B package verify
+
+      - name: Package Linux server tarballs
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux/rc-server-rust-linux-amd64
+          mkdir -p release-linux/rc-server-java-linux
+
+          cp server-rust/target/x86_64-unknown-linux-musl/release/rc-server-rust release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/start.sh release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/stop.sh release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/rc-server-rust.service release-linux/rc-server-rust-linux-amd64/
+          chmod +x release-linux/rc-server-rust-linux-amd64/rc-server-rust \
+                   release-linux/rc-server-rust-linux-amd64/start.sh \
+                   release-linux/rc-server-rust-linux-amd64/stop.sh
+
+          cp server-java/rc-web/target/rc-web-1.0.0.jar release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/start.sh release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/stop.sh release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/rc-server-java.service release-linux/rc-server-java-linux/
+          chmod +x release-linux/rc-server-java-linux/start.sh \
+                   release-linux/rc-server-java-linux/stop.sh
+
+          cd release-linux
+          tar -czf rc-server-rust-linux-amd64.tar.gz rc-server-rust-linux-amd64
+          tar -czf rc-server-java-linux.tar.gz rc-server-java-linux
+          ls -lh *.tar.gz
+
+      - name: Upload Linux server artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-servers
+          path: |
+            release-linux/rc-server-rust-linux-amd64.tar.gz
+            release-linux/rc-server-java-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build Android APK (arm64-v8a & armeabi-v7a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Flutter Android scaffold (if absent)
+        working-directory: client-mobile
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org com.rc --project-name rc_mobile .
+          fi
+
+      - name: Cross-compile rc-mobile-ffi for Android
+        working-directory: crates/rc-mobile-ffi
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}}"
+          mkdir -p ../../client-mobile/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o ../../client-mobile/android/app/src/main/jniLibs \
+            build --release
+
+      - name: Build Android Release APKs
+        working-directory: client-mobile
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
+          mkdir -p ../dist/mobile
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../dist/mobile/RemoteControl-android-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk ../dist/mobile/RemoteControl-android-armeabi-v7a.apk
+          ls -lh ../dist/mobile/*.apk
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/mobile/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  build-ios:
+    name: Build iOS Unsigned IPA (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain & iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Flutter iOS scaffold (if absent)
+        working-directory: client-mobile
+        run: |
+          if [ ! -d "ios" ]; then
+            flutter create --platforms=ios --org com.rc --project-name rc_mobile .
+          fi
+
+      - name: Compile Rust rc-mobile-ffi staticlib for iOS (arm64)
+        run: |
+          chmod +x scripts/build-ios-rust.sh
+          ./scripts/build-ios-rust.sh
+
+      - name: Configure iOS Info.plist, pink AppIcon & preserve Rust FFI symbols
+        run: |
+          python3 - <<'PY'
+          import json
+          import plistlib
+          import struct
+          import zlib
+          from pathlib import Path
+
+          plist_path = Path("client-mobile/ios/Runner/Info.plist")
+          with plist_path.open("rb") as f:
+              plist = plistlib.load(f)
+          plist.setdefault("NSLocalNetworkUsageDescription", "用于局域网 P2P 发现与直连您的远程电脑")
+          plist.setdefault("CFBundleDisplayName", "RemoteControl")
+          with plist_path.open("wb") as f:
+              plistlib.dump(plist, f)
+
+          def write_pink_icon_png(path: Path, size: int) -> None:
+              def chunk(tag: bytes, data: bytes) -> bytes:
+                  return (
+                      struct.pack(">I", len(data))
+                      + tag
+                      + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                  )
+
+              rows = bytearray()
+              for y in range(size):
+                  rows.append(0)
+                  fy = (y + 0.5) * (32.0 / size)
+                  t = max(0.0, min(1.0, fy / 32.0))
+                  bg_r = int(224.0 * (1.0 - t) + 202.0 * t)
+                  bg_g = int(59.0 * (1.0 - t) + 46.0 * t)
+                  bg_b = int(86.0 * (1.0 - t) + 72.0 * t)
+                  for x in range(size):
+                      fx = (x + 0.5) * (32.0 / size)
+                      on_outer = 7.0 <= fx <= 25.0 and 8.0 <= fy <= 20.0
+                      in_inner = 9.0 <= fx <= 23.0 and 10.0 <= fy <= 18.0
+                      on_stand = (14.0 <= fx <= 18.0 and 20.0 <= fy <= 22.5) or (
+                          11.0 <= fx <= 21.0 and 22.0 <= fy <= 23.8
+                      )
+                      dx = fx - 16.0
+                      dy = fy - 14.0
+                      on_dot = (dx * dx + dy * dy) <= 4.2
+                      if (on_outer and not in_inner) or on_stand or on_dot:
+                          rows.extend((255, 255, 255))
+                      else:
+                          rows.extend((bg_r, bg_g, bg_b))
+
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+              png = (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+                  + chunk(b"IEND", b"")
+              )
+              path.write_bytes(png)
+
+          icon_dir = Path("client-mobile/ios/Runner/Assets.xcassets/AppIcon.appiconset")
+          contents_json = icon_dir / "Contents.json"
+          if contents_json.exists():
+              meta = json.loads(contents_json.read_text(encoding="utf-8"))
+              for entry in meta.get("images", []):
+                  fname = entry.get("filename")
+                  size_str = entry.get("size", "")
+                  scale_str = entry.get("scale", "1x")
+                  if not fname or "x" not in size_str:
+                      continue
+                  base_px = float(size_str.split("x")[0])
+                  scale = float(scale_str.replace("x", ""))
+                  px = int(round(base_px * scale))
+                  if px > 0:
+                      write_pink_icon_png(icon_dir / fname, px)
+
+          xcconfigs = [
+              Path("client-mobile/ios/Flutter/Release.xcconfig"),
+              Path("client-mobile/ios/Flutter/Debug.xcconfig"),
+              Path("client-mobile/ios/Flutter/Profile.xcconfig"),
+          ]
+          extra_lines = [
+              'OTHER_LDFLAGS = $(inherited) -force_load "$(SRCROOT)/Runner/librc_mobile_ffi.a" -Wl,-export_dynamic',
+              'DEAD_CODE_STRIPPING = NO',
+              'STRIP_STYLE = non-global',
+              'STRIP_INSTALLED_PRODUCT = NO',
+          ]
+          for cfg in xcconfigs:
+              if cfg.exists():
+                  content = cfg.read_text(encoding="utf-8")
+                  if "librc_mobile_ffi.a" not in content:
+                      cfg.write_text(
+                          content.rstrip() + "\n" + "\n".join(extra_lines) + "\n",
+                          encoding="utf-8",
+                      )
+          PY
+
+      - name: Build unsigned iOS Runner.app
+        working-directory: client-mobile
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Verify Rust FFI symbols are exported in Runner binary
+        run: |
+          RUNNER_BIN="client-mobile/build/ios/iphoneos/Runner.app/Runner"
+          EXPORTED_SYMS="$(nm -gU "$RUNNER_BIN" | grep "rc_mobile_" || true)"
+          printf '%s\n' "$EXPORTED_SYMS"
+          if ! printf '%s\n' "$EXPORTED_SYMS" | grep -q "rc_mobile_init"; then
+            echo "ERROR: rc_mobile_init symbol missing from Runner binary!" >&2
+            exit 1
+          fi
+
+      - name: Package RemoteControl-unsigned.ipa
+        run: |
+          mkdir -p dist/mobile/Payload
+          cp -R client-mobile/build/ios/iphoneos/Runner.app dist/mobile/Payload/Runner.app
+          cd dist/mobile
+          zip -qry RemoteControl-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh RemoteControl-unsigned.ipa
+
+      - name: Upload iOS Unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/mobile/RemoteControl-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-windows
+      - build-linux-servers
+      - build-android
+      - build-ios
+    steps:
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums and release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          echo "=== SHA256SUMS ==="
+          cat SHA256SUMS.txt
+
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RemoteControl ${{ github.ref_name }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          body: |
+            > **全平台自动构建发布 / All-Platform Automated Release**
+            > 包含 Windows 桌面端、Android APK、iOS 无签名 IPA、Linux Rust 服务端与 Linux Java 服务端（所有端协议 100% 互通）。
+            > Includes Windows Desktop, Android APK, iOS Unsigned IPA, Linux Rust Server, and Linux Java 21 Server (100% protocol-compatible).
+
+            ---
+
+            ## 中文安装与部署指南
+
+            ### 1. 产物清单
+            - **Windows 桌面客户端（控/被控二合一）**
+              - `RemoteControl-Setup-*-x64.exe`：图形化安装程序（**推荐**，自动注册锁屏/UAC 后台服务）
+              - `RemoteControl-*-x64.msi`：Windows Installer 标准安装包
+              - `rc-client-*-x64-portable.exe`：免安装单文件便携版
+            - **Android 主控端（手机控电脑，永久有效）**
+              - `RemoteControl-android-arm64-v8a.apk`：64 位安装包（绝大多数现代手机选此包）
+              - `RemoteControl-android-armeabi-v7a.apk`：旧款 32 位设备安装包
+            - **iOS 主控端（手机控电脑，无需 $99 开发者账号）**
+              - `RemoteControl-unsigned.ipa`：arm64 无签名包（配合免费 Apple ID 自签安装）
+            - **Linux 信令与中继服务端（二选一，协议完全互通）**
+              - `rc-server-rust-linux-amd64.tar.gz`：Rust 静态编译零依赖版（推荐轻量 VPS）
+              - `rc-server-java-linux.tar.gz`：Java 21 Spring Boot + Netty 版
+            - **校验文件**：`SHA256SUMS.txt`
+
+            ### 2. Android 安装方法
+            1. 下载 `RemoteControl-android-arm64-v8a.apk`（若旧设备提示不兼容，改用 `armeabi-v7a`）。
+            2. 在手机上直接点击 `.apk` 安装，按系统提示允许**“安装未知来源应用”**（或通过电脑执行 `adb install -r RemoteControl-android-arm64-v8a.apk`）。
+            3. 打开应用，输入服务器地址、认证端口（默认 `21115`）及账号密码登录即可使用，**永久有效无需续签**。
+
+            ### 3. iOS 安装方法（支持 iOS 17 / 18 / 26 / 27+ 高版本）
+            > 免费 Apple ID 自签每 **7 天**续签一次（单机最多 3 个自签应用）；建议使用备用免费 Apple ID。
+            - **方案 A：Windows / macOS + Sideloadly（推荐，最稳妥）**
+              1. 安装 [Sideloadly](https://sideloadly.io/)；Windows 需安装 **Apple 官网独立版 iTunes 与 iCloud**（勿装微软商店版）并登录一次 iCloud。
+              2. USB 连接 iPhone 并点击“信任此电脑”。在 Sideloadly 展开 `Advanced Options`，将 `Anisette Option` 设为 **Local Anisette**（防止远程验证超时）。
+              3. 拖入 `RemoteControl-unsigned.ipa`，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 自动续签），点击 **Start** 完成安装。
+            - **方案 B：SideStore（脱离电脑手机端无线续签）**
+              - 首次用电脑装好 [SideStore](https://sidestore.io/) 后，把 `RemoteControl-unsigned.ipa` 导入 SideStore，开启 `LocalDevVPN` 即可直接在手机端续签。（若 `iLoader` 报 `tls handshake eof`，请开启代理 TUN 模式切换 Anisette v3 服务器或改用方案 A。）
+            - **方案 C：TrollStore（仅旧版 iOS 14.0–16.6.1 / 部分 17.0）**
+              - 直接将 `.ipa` 导入巨魔永久免签安装，无需 Apple ID。
+            - **首次启动必做（高版本 iOS）**：
+              1. `设置 -> 通用 -> VPN与设备管理` → 信任对应 Apple ID 证书；
+              2. `设置 -> 隐私与安全性` → 拉到底部开启 **开发者模式** 并重启手机；
+              3. 打开 **RemoteControl** 时允许 **本地网络** 权限（用于局域网 P2P 直连）。
+
+            ### 4. Linux 服务端快速部署（Rust / Java）
+            - 放行服务器防火墙端口：`21115/TCP`（HTTP 认证与管理）、`21116/TCP+UDP`（信令与 NAT 探测）、`21117/TCP`（中继转发）。
+            - **Rust 版（零依赖）**：`tar -xzf rc-server-rust-linux-amd64.tar.gz && cd rc-server-rust-linux-amd64 && ./start.sh`
+            - **Java 版（需 JDK 21）**：`tar -xzf rc-server-java-linux.tar.gz && cd rc-server-java-linux && ./start.sh`
+            - 首次启动会自动生成随机密钥和默认管理员账号密码，查看 `logs/` 目录日志获取初始凭据。
+
+            ---
+
+            ## English Installation & Deployment Guide
+
+            ### 1. Release Assets
+            - **Windows Desktop Client (Controller + Controlled 2-in-1)**
+              - `RemoteControl-Setup-*-x64.exe`: GUI installer (**Recommended**, auto-registers lock-screen/UAC helper service)
+              - `RemoteControl-*-x64.msi`: Standard Windows Installer package
+              - `rc-client-*-x64-portable.exe`: Standalone portable executable
+            - **Android Controller (Mobile-to-PC, permanent)**
+              - `RemoteControl-android-arm64-v8a.apk`: 64-bit APK (for almost all modern Android devices)
+              - `RemoteControl-android-armeabi-v7a.apk`: 32-bit APK (for legacy devices)
+            - **iOS Controller (Mobile-to-PC, no $99 Apple Developer account required)**
+              - `RemoteControl-unsigned.ipa`: arm64 unsigned IPA for free Apple ID sideloading
+            - **Linux Signaling & Relay Servers (choose either; 100% protocol-compatible)**
+              - `rc-server-rust-linux-amd64.tar.gz`: Zero-dependency static musl binary (ideal for lightweight VPS)
+              - `rc-server-java-linux.tar.gz`: Java 21 Spring Boot + Netty server package
+            - **Checksums**: `SHA256SUMS.txt`
+
+            ### 2. Android Installation
+            1. Download `RemoteControl-android-arm64-v8a.apk` (use `armeabi-v7a` only if your device is 32-bit).
+            2. Tap the `.apk` on your phone and allow **Install unknown apps** when prompted (or install via `adb install -r RemoteControl-android-arm64-v8a.apk`).
+            3. Launch the app and sign in with your server host, auth port (default `21115`), and credentials. No periodic re-signing is required.
+
+            ### 3. iOS Installation (iOS 17 / 18 / 26 / 27+ Supported)
+            > Free Apple ID signatures expire every **7 days** (up to 3 sideloaded apps per device). Using a secondary Apple ID is recommended.
+            - **Option A: Sideloadly on Windows / macOS (Recommended)**
+              1. Install [Sideloadly](https://sideloadly.io/). On Windows, install the **standalone (non-Microsoft Store) iTunes & iCloud** from Apple and sign in to iCloud once.
+              2. Connect your iPhone via USB and tap **Trust This Computer**. In Sideloadly, open `Advanced Options` and set `Anisette Option` to **Local Anisette** to avoid remote server timeouts.
+              3. Drag `RemoteControl-unsigned.ipa` into Sideloadly, enter a free Apple ID, check `Automatically refresh` (Wi-Fi auto-renew), and click **Start**.
+            - **Option B: SideStore (PC-free wireless refresh)**
+              - After initial setup of [SideStore](https://sidestore.io/) via PC, import `RemoteControl-unsigned.ipa` on your iPhone and enable `LocalDevVPN` to refresh directly on-device. (If `iLoader` fails with `tls handshake eof`, enable TUN mode on your proxy and switch Anisette v3 servers, or use Option A.)
+            - **Option C: TrollStore (Legacy iOS 14.0–16.6.1 / select 17.0)**
+              - Import the unsigned `.ipa` directly into TrollStore for permanent installation without an Apple ID.
+            - **First-Launch Steps (Modern iOS)**:
+              1. Go to `Settings -> General -> VPN & Device Management` and **Trust** your Apple ID certificate.
+              2. Go to `Settings -> Privacy & Security`, scroll to the bottom, enable **Developer Mode**, and reboot your iPhone.
+              3. Open **RemoteControl** and allow **Local Network** permission (required for LAN UDP P2P direct connections).
+
+            ### 4. Linux Server Quick Start (Rust / Java)
+            - Open firewall ports: `21115/TCP` (HTTP auth/admin), `21116/TCP+UDP` (signaling & NAT probe), `21117/TCP` (TCP relay).
+            - **Rust Edition (zero dependencies)**: `tar -xzf rc-server-rust-linux-amd64.tar.gz && cd rc-server-rust-linux-amd64 && ./start.sh`
+            - **Java Edition (requires JDK 21)**: `tar -xzf rc-server-java-linux.tar.gz && cd rc-server-java-linux && ./start.sh`
+            - Random secrets and the initial admin password are generated automatically on first launch—check `logs/` to view them.
+          files: |
+            release-assets/*

@@ -11,9 +11,6 @@ on:
         description: "Build iOS Unsigned IPA (for Sideloadly / SideStore / TrollStore)"
         type: boolean
         default: true
-  push:
-    tags:
-      - "v*"
 
 jobs:
   build-android-apk:

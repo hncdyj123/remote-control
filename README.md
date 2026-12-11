@@ -1,5 +1,9 @@
 # RemoteControl
 
+> **免责声明 / Disclaimer**：本项目仅供学习研究、个人多设备管理及合法授权远程协助使用，严禁用于任何非法用途；一切使用行为与风险责任由使用者自行承担，作者不承担连带责任。基于 [MIT License](./LICENSE) 开源。
+>
+> For learning, research, personal multi-device management, and authorized remote assistance only; any illegal use is strictly prohibited. Users assume full responsibility for their usage. Licensed under [MIT License](./LICENSE).
+
 一套自托管、端到端加密（E2EE）、支持 **UDP P2P 打洞直连优先 + TCP 中继无缝回退** 的跨平台远程控制套件。
 
 - **Windows 桌面端 (`client-rust/`)**：基于 **Rust + egui/eframe + Tokio**，控制端与被控端二合一，单文件独立运行、低内存占用，内置 LocalSystem 特权服务以支持锁屏与 UAC 弹窗操作。
@@ -212,7 +216,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-local-demo.ps1 -ServerTyp
 
 ---
 
-## 免责声明与开源协议
+## 开源协议
 
-- 本项目仅供合法授权的远程协助、个人多设备管理及学习研究使用，使用者需严格遵守所在地区法律法规与网络安全规范，禁止用于任何未经授权的远程访问行为。
-- 本项目基于 [MIT License](./LICENSE) 开源。
+- 本项目基于 [MIT License](./LICENSE) 开源，使用前请遵守顶部免责声明与所在地区法律法规。

@@ -4,6 +4,7 @@ import 'controllers/rc_controller.dart';
 import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 import 'screens/remote_viewer_screen.dart';
+import 'theme/app_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -91,20 +92,8 @@ class _RemoteControlMobileAppState extends State<RemoteControlMobileApp> {
           debugShowCheckedModeBanner: false,
           scaffoldMessengerKey: _messengerKey,
           themeMode: _controller.themeMode,
-          theme: ThemeData(
-            useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF0E78D5),
-              brightness: Brightness.light,
-            ),
-          ),
-          darkTheme: ThemeData(
-            useMaterial3: true,
-            colorScheme: ColorScheme.fromSeed(
-              seedColor: const Color(0xFF38BDF8),
-              brightness: Brightness.dark,
-            ),
-          ),
+          theme: RcAppTheme.light(),
+          darkTheme: RcAppTheme.dark(),
           home: body,
         );
       },

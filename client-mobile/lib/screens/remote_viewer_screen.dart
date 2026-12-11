@@ -7,6 +7,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../controllers/rc_controller.dart';
 import '../models/app_state.dart';
+import '../theme/app_theme.dart';
 
 enum _TouchControlMode { trackpad, direct }
 
@@ -615,7 +616,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                         vertical: 16,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.black.withOpacity(0.75),
+                        color: Colors.black.withValues(alpha: 0.75),
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(color: Colors.white24),
                       ),
@@ -658,7 +659,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.68),
+                          color: Colors.black.withValues(alpha: 0.68),
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(color: Colors.white12),
                         ),
@@ -737,7 +738,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     right: 10,
                     child: SafeArea(
                       child: Material(
-                        color: Colors.black.withOpacity(0.55),
+                        color: Colors.black.withValues(alpha: 0.55),
                         shape: const StadiumBorder(),
                         child: InkWell(
                           customBorder: const StadiumBorder(),
@@ -780,7 +781,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.orange.shade800.withOpacity(0.92),
+                          color: Colors.orange.shade800.withValues(alpha: 0.92),
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: const Text(
@@ -810,7 +811,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                               vertical: 6,
                             ),
                             decoration: BoxDecoration(
-                              color: Colors.black.withOpacity(0.72),
+                              color: Colors.black.withValues(alpha: 0.72),
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(color: Colors.white12),
                             ),
@@ -927,7 +928,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
       decoration: BoxDecoration(
-        color: color.withOpacity(0.24),
+        color: color.withValues(alpha: 0.24),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: color),
       ),
@@ -947,7 +948,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
       margin: const EdgeInsets.symmetric(horizontal: 10),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.76),
+        color: Colors.black.withValues(alpha: 0.76),
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: Colors.white12),
       ),
@@ -1012,8 +1013,8 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
       padding: const EdgeInsets.only(right: 6),
       child: Material(
         color: active
-            ? const Color(0xFF0E78D5).withOpacity(0.85)
-            : Colors.white.withOpacity(0.12),
+            ? RcColors.accent.withValues(alpha: 0.90)
+            : Colors.white.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(10),
         child: InkWell(
           borderRadius: BorderRadius.circular(10),
@@ -1044,10 +1045,10 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     required VoidCallback onTap,
   }) {
     final bg = danger
-        ? Colors.red.shade700.withOpacity(0.85)
+        ? Colors.red.shade700.withValues(alpha: 0.85)
         : active
-            ? const Color(0xFF0E78D5)
-            : Colors.white.withOpacity(0.14);
+            ? RcColors.accent
+            : Colors.white.withValues(alpha: 0.14);
     return Padding(
       padding: const EdgeInsets.only(right: 6),
       child: Material(
@@ -1118,7 +1119,7 @@ class _RemoteFramePainter extends CustomPainter {
         ..strokeWidth = 2.2
         ..strokeJoin = StrokeJoin.round;
       final fillPaint = Paint()
-        ..color = dragLockActive ? const Color(0xFF38BDF8) : Colors.white
+        ..color = dragLockActive ? RcColors.accentLight : Colors.white
         ..style = PaintingStyle.fill;
 
       canvas.drawPath(arrow, strokePaint);
@@ -1129,7 +1130,7 @@ class _RemoteFramePainter extends CustomPainter {
           Offset(cx, cy),
           6,
           Paint()
-            ..color = const Color(0xFF0E78D5).withOpacity(0.55)
+            ..color = RcColors.accent.withValues(alpha: 0.65)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 2.0,
         );

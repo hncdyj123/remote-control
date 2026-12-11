@@ -13,7 +13,7 @@ import '../models/app_state.dart';
 class RcController extends ChangeNotifier {
   RcMobileBindings? _bindings;
   MobileAppState _state = const MobileAppState();
-  ThemeMode _themeMode = ThemeMode.system;
+  ThemeMode _themeMode = ThemeMode.light;
 
   Timer? _stateTimer;
   Timer? _frameTimer;

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../controllers/rc_controller.dart';
+import '../theme/app_theme.dart';
 
 class LoginScreen extends StatefulWidget {
   final RcController controller;
@@ -66,33 +67,51 @@ class _LoginScreenState extends State<LoginScreen> {
     final scheme = Theme.of(context).colorScheme;
 
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Container(
-                    width: 68,
-                    height: 68,
-                    margin: const EdgeInsets.only(bottom: 16),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [scheme.primary, scheme.primaryContainer],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(18),
-                    ),
-                    child: const Icon(
-                      Icons.desktop_windows_rounded,
-                      color: Colors.white,
-                      size: 36,
-                    ),
-                  ),
+      body: Column(
+        children: [
+          Container(
+            height: 4,
+            color: RcColors.accent,
+          ),
+          Expanded(
+            child: SafeArea(
+              top: true,
+              child: Center(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Container(
+                            width: 60,
+                            height: 60,
+                            margin: const EdgeInsets.only(bottom: 16),
+                            decoration: BoxDecoration(
+                              gradient: const LinearGradient(
+                                colors: [RcColors.accent, RcColors.accentHover],
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                              ),
+                              borderRadius: BorderRadius.circular(16),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: RcColors.accent.withValues(alpha: 0.28),
+                                  blurRadius: 14,
+                                  offset: const Offset(0, 6),
+                                ),
+                              ],
+                            ),
+                            child: const Icon(
+                              Icons.desktop_windows_rounded,
+                              color: Colors.white,
+                              size: 32,
+                            ),
+                          ),
+                        ),
                   Text(
                     'RemoteControl 移动主控端',
                     style: Theme.of(context).textTheme.headlineSmall?.copyWith(
@@ -213,6 +232,9 @@ class _LoginScreenState extends State<LoginScreen> {
             ),
           ),
         ),
+            ),
+          ),
+        ],
       ),
     );
   }

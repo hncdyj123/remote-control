@@ -42,14 +42,31 @@ if ((Test-Path "D:\devtools\flutter\bin") -and -not (Get-Command flutter -ErrorA
 if (-not $env:PUB_CACHE -and (Test-Path "D:\devtools")) {
     $env:PUB_CACHE = "D:\devtools\pub-cache"
 }
+if (-not $env:GRADLE_USER_HOME -and (Test-Path "D:\devtools")) {
+    $env:GRADLE_USER_HOME = "D:\devtools\gradle"
+}
+if (-not $env:USERPROFILE) {
+    $env:USERPROFILE = [Environment]::GetFolderPath("UserProfile")
+}
 if (-not $env:LOCALAPPDATA -and $env:USERPROFILE) {
     $env:LOCALAPPDATA = Join-Path $env:USERPROFILE "AppData\Local"
+}
+if (-not $env:APPDATA -and $env:USERPROFILE) {
+    $env:APPDATA = Join-Path $env:USERPROFILE "AppData\Roaming"
 }
 if (-not $env:FLUTTER_STORAGE_BASE_URL) {
     $env:FLUTTER_STORAGE_BASE_URL = "https://storage.flutter-io.cn"
 }
 if (-not $env:PUB_HOSTED_URL) {
     $env:PUB_HOSTED_URL = "https://pub.flutter-io.cn"
+}
+if (-not $env:HTTP_PROXY) {
+    $reg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+    if ($reg -and $reg.ProxyEnable -eq 1 -and $reg.ProxyServer -and ($reg.ProxyServer -notmatch "=")) {
+        $proxyUrl = if ($reg.ProxyServer -match "^https?://") { $reg.ProxyServer } else { "http://$($reg.ProxyServer)" }
+        $env:HTTP_PROXY = $proxyUrl
+        $env:HTTPS_PROXY = $proxyUrl
+    }
 }
 
 function Require-Command {

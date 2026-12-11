@@ -122,10 +122,14 @@ jobs:
           chmod +x scripts/build-ios-rust.sh
           ./scripts/build-ios-rust.sh
 
-      - name: Configure iOS Info.plist & force-load Rust static library
+      - name: Configure iOS Info.plist, pink AppIcon & force-load Rust static library
         run: |
           python3 - <<'PY'
+          import json
+          import math
           import plistlib
+          import struct
+          import zlib
           from pathlib import Path
 
           # 1. Add Local Network usage description (required on iOS 14+ for LAN UDP P2P discovery)
@@ -137,7 +141,65 @@ jobs:
           with plist_path.open("wb") as f:
               plistlib.dump(plist, f)
 
-          # 2. Force-load librc_mobile_ffi.a so DynamicLibrary.process() resolves all C-ABI symbols
+          # 2. Generate desktop-consistent rose-pink (#E03B56 -> #CA2E48) iOS AppIcon set
+          def write_pink_icon_png(path: Path, size: int) -> None:
+              def chunk(tag: bytes, data: bytes) -> bytes:
+                  return (
+                      struct.pack(">I", len(data))
+                      + tag
+                      + data
+                      + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                  )
+
+              rows = bytearray()
+              for y in range(size):
+                  rows.append(0)
+                  fy = (y + 0.5) * (32.0 / size)
+                  t = max(0.0, min(1.0, fy / 32.0))
+                  bg_r = int(224.0 * (1.0 - t) + 202.0 * t)
+                  bg_g = int(59.0 * (1.0 - t) + 46.0 * t)
+                  bg_b = int(86.0 * (1.0 - t) + 72.0 * t)
+                  for x in range(size):
+                      fx = (x + 0.5) * (32.0 / size)
+                      on_outer = 7.0 <= fx <= 25.0 and 8.0 <= fy <= 20.0
+                      in_inner = 9.0 <= fx <= 23.0 and 10.0 <= fy <= 18.0
+                      on_stand = (14.0 <= fx <= 18.0 and 20.0 <= fy <= 22.5) or (
+                          11.0 <= fx <= 21.0 and 22.0 <= fy <= 23.8
+                      )
+                      dx = fx - 16.0
+                      dy = fy - 14.0
+                      on_dot = (dx * dx + dy * dy) <= 4.2
+                      if (on_outer and not in_inner) or on_stand or on_dot:
+                          rows.extend((255, 255, 255))
+                      else:
+                          rows.extend((bg_r, bg_g, bg_b))
+
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+              png = (
+                  b"\x89PNG\r\n\x1a\n"
+                  + chunk(b"IHDR", ihdr)
+                  + chunk(b"IDAT", zlib.compress(bytes(rows), 6))
+                  + chunk(b"IEND", b"")
+              )
+              path.write_bytes(png)
+
+          icon_dir = Path("client-mobile/ios/Runner/Assets.xcassets/AppIcon.appiconset")
+          contents_json = icon_dir / "Contents.json"
+          if contents_json.exists():
+              meta = json.loads(contents_json.read_text(encoding="utf-8"))
+              for entry in meta.get("images", []):
+                  fname = entry.get("filename")
+                  size_str = entry.get("size", "")
+                  scale_str = entry.get("scale", "1x")
+                  if not fname or "x" not in size_str:
+                      continue
+                  base_px = float(size_str.split("x")[0])
+                  scale = float(scale_str.replace("x", ""))
+                  px = int(round(base_px * scale))
+                  if px > 0:
+                      write_pink_icon_png(icon_dir / fname, px)
+
+          # 3. Force-load librc_mobile_ffi.a so DynamicLibrary.process() resolves all C-ABI symbols
           xcconfigs = [
               Path("client-mobile/ios/Flutter/Release.xcconfig"),
               Path("client-mobile/ios/Flutter/Debug.xcconfig"),

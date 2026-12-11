@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../controllers/rc_controller.dart';
 import '../models/app_state.dart';
+import '../theme/app_theme.dart';
 
 class HomeScreen extends StatefulWidget {
   final RcController controller;
@@ -135,7 +136,28 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('RemoteControl'),
+        title: Row(
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: RcColors.accent,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(
+                Icons.desktop_windows_rounded,
+                color: Colors.white,
+                size: 16,
+              ),
+            ),
+            const SizedBox(width: 10),
+            const Text(
+              'RemoteControl',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),
@@ -143,7 +165,7 @@ class _HomeScreenState extends State<HomeScreen> {
               avatar: Icon(
                 Icons.circle,
                 size: 10,
-                color: st.signalConnected ? Colors.green : Colors.orange,
+                color: st.signalConnected ? RcColors.ok : RcColors.warn,
               ),
               label: Text(
                 st.signalConnected ? '信令在线' : '重连中',
@@ -303,8 +325,10 @@ class _HomeScreenState extends State<HomeScreen> {
             (d) => Card(
               margin: const EdgeInsets.only(bottom: 8),
               child: ListTile(
-                leading: const CircleAvatar(
-                  child: Icon(Icons.computer),
+                leading: CircleAvatar(
+                  backgroundColor: scheme.primaryContainer,
+                  foregroundColor: scheme.primary,
+                  child: const Icon(Icons.computer),
                 ),
                 title: Text(d.displayName),
                 subtitle: Text('${formatDeviceId(d.deviceId)} · ${d.osName}'),
@@ -542,7 +566,12 @@ class _HomeScreenState extends State<HomeScreen> {
               return Card(
                 margin: const EdgeInsets.only(bottom: 8),
                 child: ListTile(
-                  leading: const Icon(Icons.call_made_rounded),
+                  leading: CircleAvatar(
+                    backgroundColor:
+                        Theme.of(context).colorScheme.primaryContainer,
+                    foregroundColor: Theme.of(context).colorScheme.primary,
+                    child: const Icon(Icons.call_made_rounded, size: 18),
+                  ),
                   title: Text(
                     '${rec.peerDeviceName.isNotEmpty ? rec.peerDeviceName : formatDeviceId(rec.peerDeviceId)} (${formatDeviceId(rec.peerDeviceId)})',
                   ),

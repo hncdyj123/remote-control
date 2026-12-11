@@ -13,13 +13,43 @@ $AndroidDir = Join-Path $MobileDir "android"
 $JniLibsDir = Join-Path $AndroidDir "app\src\main\jniLibs"
 $DistMobileDir = Join-Path $RootDir "dist\mobile"
 
-# Ensure local Rust toolchain (D:\devtools) is on PATH when present
+# Ensure local toolchains (D:\devtools, JDK 21) are configured even in non-login shells
 if ((Test-Path "D:\devtools\rustup") -and -not $env:RUSTUP_HOME) {
     $env:RUSTUP_HOME = "D:\devtools\rustup"
 }
 if ((Test-Path "D:\devtools\cargo") -and -not $env:CARGO_HOME) {
     $env:CARGO_HOME = "D:\devtools\cargo"
     $env:Path = "D:\devtools\cargo\bin;$env:Path"
+}
+if ((Test-Path "D:\Program Files\Java\jdk-21.0.2") -and -not $env:JAVA_HOME) {
+    $env:JAVA_HOME = "D:\Program Files\Java\jdk-21.0.2"
+    $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+}
+if ((Test-Path "D:\devtools\android-sdk") -and -not $env:ANDROID_HOME) {
+    $env:ANDROID_HOME = "D:\devtools\android-sdk"
+    $env:ANDROID_SDK_ROOT = "D:\devtools\android-sdk"
+    $env:Path = "D:\devtools\android-sdk\platform-tools;D:\devtools\android-sdk\cmdline-tools\latest\bin;$env:Path"
+}
+if ((Test-Path "D:\devtools\android-sdk\ndk") -and -not $env:ANDROID_NDK_HOME) {
+    $latestNdk = Get-ChildItem "D:\devtools\android-sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+    if ($latestNdk) {
+        $env:ANDROID_NDK_HOME = $latestNdk.FullName
+    }
+}
+if ((Test-Path "D:\devtools\flutter\bin") -and -not (Get-Command flutter -ErrorAction SilentlyContinue)) {
+    $env:Path = "D:\devtools\flutter\bin;$env:Path"
+}
+if (-not $env:PUB_CACHE -and (Test-Path "D:\devtools")) {
+    $env:PUB_CACHE = "D:\devtools\pub-cache"
+}
+if (-not $env:LOCALAPPDATA -and $env:USERPROFILE) {
+    $env:LOCALAPPDATA = Join-Path $env:USERPROFILE "AppData\Local"
+}
+if (-not $env:FLUTTER_STORAGE_BASE_URL) {
+    $env:FLUTTER_STORAGE_BASE_URL = "https://storage.flutter-io.cn"
+}
+if (-not $env:PUB_HOSTED_URL) {
+    $env:PUB_HOSTED_URL = "https://pub.flutter-io.cn"
 }
 
 function Require-Command {

@@ -10,6 +10,7 @@ dist/**/*.apk
 dist/**/*.ipa
 
 # Mobile (Flutter / Android / iOS generated & signing secrets)
+**/.flutter_tool_state
 client-mobile/.dart_tool/
 client-mobile/.flutter-plugins
 client-mobile/.flutter-plugins-dependencies

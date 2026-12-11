@@ -12,11 +12,14 @@ IOS_RUNNER_DIR="$ROOT_DIR/client-mobile/ios/Runner"
 echo "==> [1/3] Adding Rust iOS target (aarch64-apple-ios)..."
 rustup target add aarch64-apple-ios
 
-echo "==> [2/3] Compiling rc-mobile-ffi staticlib for aarch64-apple-ios (release)..."
-cargo build \
+echo "==> [2/3] Compiling rc-mobile-ffi staticlib for aarch64-apple-ios (release, pure Mach-O without LLVM bitcode)..."
+# Disable LTO & LLVM bitcode embedding so Xcode's Apple LLVM toolchain (nm/ld)
+# never chokes on newer rustc LLVM bitcode versions ("Not an int attribute").
+RUSTFLAGS="${RUSTFLAGS:-} -C embed-bitcode=no" cargo build \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p rc-mobile-ffi \
   --release \
+  --config 'profile.release.lto=false' \
   --config 'profile.release.strip=false' \
   --target aarch64-apple-ios
 

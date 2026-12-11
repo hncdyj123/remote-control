@@ -1,5 +1,4 @@
 use chrono::Local;
-use egui::ColorImage;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
@@ -11,18 +10,16 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::clipboard_win::{clipboard_stage_dir, ClipboardPayload, ClipboardWatcher};
 use crate::config::{AppConfig, ControlRecord, ImageQualityPreset, StorageManager};
 use crate::crypto::{build_auth_proof, verify_incoming_auth, KeyExchangePair, SessionCipher};
-use crate::desktop_win::{
-    apply_key_action, apply_pointer_button, apply_pointer_move, apply_pointer_wheel,
-    apply_text_input, now_ms, poll_local_user_activity, screen_dimensions, trigger_ctrl_alt_del,
-    CapturedFrame, FrameCapturePipeline,
-};
 use crate::file_transfer::{
     list_directory, resolve_virtual_path, IncomingFileStream, OutgoingFileStream,
     SessionFileEngine, TransferDirection, TransferProgressItem, TransferStatus,
     CLIPBOARD_AUTO_PULL_MAX_BYTES,
+};
+use crate::platform::{
+    clipboard_stage_dir, now_ms, CapturedFrame, ClipboardFactory, ClipboardPayload,
+    ClipboardWatcherAdapter, DecodedFrame, HostPlatform,
 };
 use crate::protocol::{
     session_tag_u32, ClipboardFileMeta, PeerMessage, RelayHandshakePacket, RemoteFileEntry,
@@ -85,7 +82,7 @@ pub struct ViewerSessionView {
     pub remote_width: u32,
     pub remote_height: u32,
     pub peer_local_owner_busy: bool,
-    pub latest_frame: Option<(u32, ColorImage)>,
+    pub latest_frame: Option<(u32, DecodedFrame)>,
     pub status_text: String,
     pub file_manager: FileManagerUiState,
 }
@@ -103,7 +100,7 @@ fn default_true_bool() -> bool {
     true
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountDeviceItem {
     pub device_id: String,
@@ -140,7 +137,7 @@ pub struct SharedAppState {
     pub auth_error: Option<String>,
     pub viewer: Option<ViewerSessionView>,
     pub incoming: Option<IncomingSessionView>,
-    pub repaint_ctx: Option<egui::Context>,
+    pub repaint_callback: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SharedAppState {
@@ -150,10 +147,8 @@ impl SharedAppState {
     }
 
     pub fn request_repaint(&self) {
-        if let Some(ctx) = &self.repaint_ctx {
-            ctx.request_repaint();
-            ctx.request_repaint_of(egui::ViewportId::from_hash_of("rc_incoming_floating_bar"));
-            ctx.request_repaint_of(egui::ViewportId::from_hash_of("rc_file_manager_window"));
+        if let Some(cb) = &self.repaint_callback {
+            cb();
         }
     }
 }
@@ -228,6 +223,8 @@ enum SessionFileCommand {
 pub fn spawn_network_engine(
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
+    host: Arc<dyn HostPlatform>,
+    clipboard: Arc<dyn ClipboardFactory>,
 ) -> mpsc::UnboundedSender<UiCommand> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -236,7 +233,7 @@ pub fn spawn_network_engine(
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime");
-        rt.block_on(run_engine_loop(shared, storage, cmd_rx));
+        rt.block_on(run_engine_loop(shared, storage, host, clipboard, cmd_rx));
     });
     cmd_tx
 }
@@ -795,6 +792,8 @@ async fn perform_account_login(
 async fn run_engine_loop(
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
+    host: Arc<dyn HostPlatform>,
+    clipboard: Arc<dyn ClipboardFactory>,
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
 ) {
     let udp_mux = match UdpMultiplexer::bind_new(shared.clone()).await {
@@ -962,7 +961,7 @@ async fn run_engine_loop(
         let _ = sig_out_tx.send(SignalMessage::Register {
             device_id: device_id.clone(),
             device_name,
-            os_name: "Windows 10+".to_string(),
+            os_name: host.os_name(),
             local_addrs: lan_addrs,
             version: "1.0.0".to_string(),
             auth_token: auth_token.clone(),
@@ -1280,6 +1279,24 @@ async fn run_engine_loop(
                                 (st.config.clone(), st.incoming.is_some(), mutual)
                             };
 
+                            if !host.supports_incoming_host() {
+                                let _ = sig_out_tx.send(SignalMessage::ConnectResp {
+                                    session_id,
+                                    accepted: false,
+                                    reason: "对端设备为纯主控移动端，不支持被远程控制".to_string(),
+                                    auth_type: String::new(),
+                                    controlled_device_id: cfg_snapshot.device_id,
+                                    controlled_device_name: cfg_snapshot.device_name,
+                                    controlled_public_key: String::new(),
+                                    controlled_candidates: Vec::new(),
+                                    screen_width: 0,
+                                    screen_height: 0,
+                                    relay_port: None,
+                                    relay_token: None,
+                                });
+                                continue;
+                            }
+
                             if mutual_conflict {
                                 let _ = sig_out_tx.send(SignalMessage::ConnectResp {
                                     session_id,
@@ -1368,7 +1385,7 @@ async fn run_engine_loop(
                             let Ok(cipher) = kx.derive_cipher(&controller_public_key, &session_id) else {
                                 continue;
                             };
-                            let (sw, sh) = screen_dimensions();
+                            let (sw, sh) = host.screen_dimensions();
                             let local_cands = udp_mux.local_candidates();
 
                             pending_controlled = Some(PendingControlledHandshake {
@@ -1420,6 +1437,8 @@ async fn run_engine_loop(
                                 udp_mux.clone(),
                                 shared.clone(),
                                 storage.clone(),
+                                host.clone(),
+                                clipboard.clone(),
                             );
                             incoming_handle = Some(handle);
                         }
@@ -1509,6 +1528,7 @@ async fn run_engine_loop(
                                 udp_mux.clone(),
                                 shared.clone(),
                                 storage.clone(),
+                                clipboard.clone(),
                             );
                             viewer_handle = Some(handle);
                         }
@@ -1714,6 +1734,7 @@ fn spawn_controller_session(
     udp_mux: Arc<UdpMultiplexer>,
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
+    clipboard: Arc<dyn ClipboardFactory>,
 ) -> ActiveSessionHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (switch_relay_tx, _switch_relay_rx) = mpsc::unbounded_channel();
@@ -1873,6 +1894,7 @@ fn spawn_controller_session(
                 &mut file_cmd_rx,
                 &mut stop_rx,
                 &shared,
+                &clipboard,
             )
             .await;
         }
@@ -2176,7 +2198,7 @@ fn handle_controller_file_cmd(
 }
 
 fn poll_controller_clipboard_sync(
-    clip_watcher: &mut ClipboardWatcher,
+    clip_watcher: &mut dyn ClipboardWatcherAdapter,
     clip_seq: &mut u32,
     next_transfer_id: &mut u32,
     next_req_id: &mut u32,
@@ -2252,6 +2274,7 @@ async fn run_controller_media_loop(
     file_cmd_rx: &mut mpsc::UnboundedReceiver<SessionFileCommand>,
     stop_rx: &mut watch::Receiver<bool>,
     shared: &Arc<Mutex<SharedAppState>>,
+    clipboard: &Arc<dyn ClipboardFactory>,
 ) -> String {
     let mut ping_tick = tokio::time::interval(Duration::from_secs(3));
     let mut file_tick = tokio::time::interval(Duration::from_millis(28));
@@ -2264,7 +2287,7 @@ async fn run_controller_media_loop(
     let mut udp_seq: u32 = 1;
     let mut canvas = ControllerCanvas::default();
     let mut file_engine = SessionFileEngine::default();
-    let mut clip_watcher = ClipboardWatcher::new();
+    let mut clip_watcher = clipboard.create_watcher();
     let mut clip_seq: u32 = 1;
     let mut next_transfer_id: u32 = 1;
     let mut next_req_id: u32 = 1;
@@ -2310,7 +2333,7 @@ async fn run_controller_media_loop(
                     }
                     _ = clip_tick.tick() => {
                         let cmsgs = poll_controller_clipboard_sync(
-                            &mut clip_watcher,
+                            &mut *clip_watcher,
                             &mut clip_seq,
                             &mut next_transfer_id,
                             &mut next_req_id,
@@ -2355,7 +2378,7 @@ async fn run_controller_media_loop(
                                 &mut fps_window,
                                 &mut canvas,
                                 &mut file_engine,
-                                &mut clip_watcher,
+                                &mut *clip_watcher,
                                 &mut next_transfer_id,
                                 &mut next_req_id,
                                 shared,
@@ -2412,7 +2435,7 @@ async fn run_controller_media_loop(
                     }
                     _ = clip_tick.tick() => {
                         let cmsgs = poll_controller_clipboard_sync(
-                            &mut clip_watcher,
+                            &mut *clip_watcher,
                             &mut clip_seq,
                             &mut next_transfer_id,
                             &mut next_req_id,
@@ -2453,7 +2476,7 @@ async fn run_controller_media_loop(
                             &mut fps_window,
                             &mut canvas,
                             &mut file_engine,
-                            &mut clip_watcher,
+                            &mut *clip_watcher,
                             &mut next_transfer_id,
                             &mut next_req_id,
                             shared,
@@ -2503,7 +2526,7 @@ fn handle_controller_incoming_packet(
     fps_window: &mut Instant,
     canvas: &mut ControllerCanvas,
     file_engine: &mut SessionFileEngine,
-    clip_watcher: &mut ClipboardWatcher,
+    clip_watcher: &mut dyn ClipboardWatcherAdapter,
     next_transfer_id: &mut u32,
     next_req_id: &mut u32,
     shared: &Arc<Mutex<SharedAppState>>,
@@ -2536,8 +2559,11 @@ fn handle_controller_incoming_packet(
                 canvas.width = w;
                 canvas.height = h;
                 canvas.rgba = rgba.into_raw();
-                let color_img =
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &canvas.rgba);
+                let decoded_frame = DecodedFrame {
+                    width: w,
+                    height: h,
+                    rgba: canvas.rgba.clone(),
+                };
                 *fps_counter += 1;
                 let elapsed = fps_window.elapsed().as_secs_f32();
                 let updated_fps = if elapsed >= 1.0 {
@@ -2556,7 +2582,7 @@ fn handle_controller_incoming_packet(
                     if let Some(f) = updated_fps {
                         v.fps = f;
                     }
-                    v.latest_frame = Some((seq, color_img));
+                    v.latest_frame = Some((seq, decoded_frame));
                 }
                 st.request_repaint();
             }
@@ -2599,10 +2625,11 @@ fn handle_controller_incoming_packet(
                         }
                     }
                 }
-                let color_img = ColorImage::from_rgba_unmultiplied(
-                    [frame_width as usize, frame_height as usize],
-                    &canvas.rgba,
-                );
+                let decoded_frame = DecodedFrame {
+                    width: frame_width,
+                    height: frame_height,
+                    rgba: canvas.rgba.clone(),
+                };
                 *fps_counter += 1;
                 let elapsed = fps_window.elapsed().as_secs_f32();
                 let updated_fps = if elapsed >= 1.0 {
@@ -2621,7 +2648,7 @@ fn handle_controller_incoming_packet(
                     if let Some(f) = updated_fps {
                         v.fps = f;
                     }
-                    v.latest_frame = Some((seq, color_img));
+                    v.latest_frame = Some((seq, decoded_frame));
                 }
                 st.request_repaint();
             }
@@ -2939,6 +2966,8 @@ fn spawn_controlled_session(
     udp_mux: Arc<UdpMultiplexer>,
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
+    host: Arc<dyn HostPlatform>,
+    clipboard: Arc<dyn ClipboardFactory>,
 ) -> ActiveSessionHandle {
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (switch_relay_tx, mut switch_relay_rx) = mpsc::unbounded_channel();
@@ -3078,6 +3107,8 @@ fn spawn_controlled_session(
                 &mut outbound_rx,
                 &mut stop_rx,
                 &shared,
+                &host,
+                &clipboard,
             )
             .await;
         }
@@ -3155,7 +3186,7 @@ async fn send_udp_fragmented(
 }
 
 fn poll_controlled_clipboard_sync(
-    clip_watcher: &mut ClipboardWatcher,
+    clip_watcher: &mut dyn ClipboardWatcherAdapter,
     clip_seq: &mut u32,
 ) -> Option<PeerMessage> {
     let payload = clip_watcher.poll_change()?;
@@ -3189,6 +3220,7 @@ fn poll_controlled_clipboard_sync(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_controlled_host_loop(
     session_tag: u32,
     transport: EstablishedTransport,
@@ -3196,9 +3228,11 @@ async fn run_controlled_host_loop(
     outbound_rx: &mut mpsc::UnboundedReceiver<PeerMessage>,
     stop_rx: &mut watch::Receiver<bool>,
     shared: &Arc<Mutex<SharedAppState>>,
+    host: &Arc<dyn HostPlatform>,
+    clipboard: &Arc<dyn ClipboardFactory>,
 ) -> String {
     let mut preset = ImageQualityPreset::Balanced;
-    let mut capture_pipe = FrameCapturePipeline::new();
+    let mut capture_pipe = host.create_capturer();
     let mut frame_seq: u32 = 1;
     let mut last_sent_seq: u32 = 0;
     let mut last_acked_seq: u32 = 0;
@@ -3207,7 +3241,7 @@ async fn run_controlled_host_loop(
     let mut last_owner_busy = false;
     let mut force_keyframe = true;
     let mut host_file_engine = SessionFileEngine::default();
-    let mut clip_watcher = ClipboardWatcher::new();
+    let mut clip_watcher = clipboard.create_watcher();
     let mut clip_seq: u32 = 1;
 
     let mut guard_timer = tokio::time::interval(Duration::from_millis(45));
@@ -3241,7 +3275,7 @@ async fn run_controlled_host_loop(
                             let st = shared.lock().unwrap();
                             (st.config.local_input_priority, st.config.local_priority_hold_ms)
                         };
-                        let busy = prio_enabled && poll_local_user_activity(hold_ms);
+                        let busy = prio_enabled && host.poll_local_user_activity(hold_ms);
                         if busy != last_owner_busy {
                             last_owner_busy = busy;
                             {
@@ -3262,7 +3296,7 @@ async fn run_controlled_host_loop(
                         }
                     }
                     _ = clip_timer.tick() => {
-                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut clip_watcher, &mut clip_seq) {
+                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut *clip_watcher, &mut clip_seq) {
                             send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &cmsg).await;
                         }
                     }
@@ -3326,7 +3360,8 @@ async fn run_controlled_host_loop(
                                 &mut force_keyframe,
                                 &mut last_acked_seq,
                                 &mut host_file_engine,
-                                &mut clip_watcher,
+                                &mut *clip_watcher,
+                                host.as_ref(),
                             ) {
                                 ControlledAction::None => {}
                                 ControlledAction::SendReply(reply) => {
@@ -3369,7 +3404,7 @@ async fn run_controlled_host_loop(
                             let st = shared.lock().unwrap();
                             (st.config.local_input_priority, st.config.local_priority_hold_ms)
                         };
-                        let busy = prio_enabled && poll_local_user_activity(hold_ms);
+                        let busy = prio_enabled && host.poll_local_user_activity(hold_ms);
                         if busy != last_owner_busy {
                             last_owner_busy = busy;
                             {
@@ -3392,7 +3427,7 @@ async fn run_controlled_host_loop(
                         }
                     }
                     _ = clip_timer.tick() => {
-                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut clip_watcher, &mut clip_seq) {
+                        if let Some(cmsg) = poll_controlled_clipboard_sync(&mut *clip_watcher, &mut clip_seq) {
                             let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &cmsg).await;
                         }
                     }
@@ -3449,7 +3484,8 @@ async fn run_controlled_host_loop(
                             &mut force_keyframe,
                             &mut last_acked_seq,
                             &mut host_file_engine,
-                            &mut clip_watcher,
+                            &mut *clip_watcher,
+                            host.as_ref(),
                         ) {
                             ControlledAction::None => {}
                             ControlledAction::SendReply(reply) => {
@@ -3482,7 +3518,8 @@ fn process_controlled_command(
     force_keyframe: &mut bool,
     last_acked_seq: &mut u32,
     host_file_engine: &mut SessionFileEngine,
-    clip_watcher: &mut ClipboardWatcher,
+    clip_watcher: &mut dyn ClipboardWatcherAdapter,
+    host: &dyn HostPlatform,
 ) -> ControlledAction {
     let Ok(plain) = cipher.decrypt(enc_full) else {
         return ControlledAction::None;
@@ -3702,7 +3739,7 @@ fn process_controlled_command(
         // Requirement 4: Ignore controller mouse/keyboard when controlled PC's local user is active!
         PeerMessage::PointerMove { norm_x, norm_y } => {
             if !local_owner_busy {
-                apply_pointer_move(norm_x, norm_y);
+                host.apply_pointer_move(norm_x, norm_y);
             }
             ControlledAction::None
         }
@@ -3713,30 +3750,30 @@ fn process_controlled_command(
             pressed,
         } => {
             if !local_owner_busy {
-                apply_pointer_button(norm_x, norm_y, button, pressed);
+                host.apply_pointer_button(norm_x, norm_y, button, pressed);
             }
             ControlledAction::None
         }
         PeerMessage::PointerWheel { delta_y } => {
             if !local_owner_busy {
-                apply_pointer_wheel(delta_y);
+                host.apply_pointer_wheel(delta_y);
             }
             ControlledAction::None
         }
         PeerMessage::KeyAction { vk_code, pressed } => {
             if !local_owner_busy {
-                apply_key_action(vk_code, pressed);
+                host.apply_key_action(vk_code, pressed);
             }
             ControlledAction::None
         }
         PeerMessage::TextInput { text } => {
             if !local_owner_busy {
-                apply_text_input(&text);
+                host.apply_text_input(&text);
             }
             ControlledAction::None
         }
         PeerMessage::SendCtrlAltDel => {
-            if let Err(err) = trigger_ctrl_alt_del() {
+            if let Err(err) = host.trigger_ctrl_alt_del() {
                 warn!("SendCtrlAltDel ignored: {err}");
             }
             ControlledAction::None

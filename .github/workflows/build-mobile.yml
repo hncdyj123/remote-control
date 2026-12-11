@@ -1,0 +1,179 @@
+name: Build Mobile Apps (Android APK & iOS Unsigned IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_android:
+        description: "Build Android APK"
+        type: boolean
+        default: true
+      build_ios:
+        description: "Build iOS Unsigned IPA (for Sideloadly / SideStore / TrollStore)"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "v*"
+    paths:
+      - "crates/rc-core/**"
+      - "crates/rc-mobile-ffi/**"
+      - "client-mobile/**"
+      - "scripts/build-ios-rust.sh"
+      - ".github/workflows/build-mobile.yml"
+
+jobs:
+  build-android-apk:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_android }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Flutter Android scaffold (if absent)
+        working-directory: client-mobile
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org com.rc --project-name rc_mobile .
+          fi
+
+      - name: Inject Android network permissions
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest_path = Path("client-mobile/android/app/src/main/AndroidManifest.xml")
+          text = manifest_path.read_text(encoding="utf-8")
+          perms = [
+              '    <uses-permission android:name="android.permission.INTERNET" />',
+              '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ]
+          for perm in perms:
+              if perm.strip() not in text:
+                  text = text.replace("<application", perm + "\n    <application", 1)
+          manifest_path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Cross-compile rc-mobile-ffi for Android (arm64-v8a + armeabi-v7a)
+        working-directory: crates/rc-mobile-ffi
+        run: |
+          mkdir -p ../../client-mobile/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o ../../client-mobile/android/app/src/main/jniLibs \
+            build --release
+
+      - name: Generate free self-signed keystore and build Release APK
+        working-directory: client-mobile
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi
+          mkdir -p ../dist/mobile
+          cp build/app/outputs/flutter-apk/*.apk ../dist/mobile/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteControl-Android-APK
+          path: dist/mobile/*.apk
+          retention-days: 30
+
+  build-ios-unsigned-ipa:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_ios }}
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain & iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Bootstrap Flutter iOS scaffold (if absent)
+        working-directory: client-mobile
+        run: |
+          if [ ! -d "ios" ]; then
+            flutter create --platforms=ios --org com.rc --project-name rc_mobile .
+          fi
+
+      - name: Compile Rust rc-mobile-ffi staticlib for iOS (arm64)
+        run: |
+          chmod +x scripts/build-ios-rust.sh
+          ./scripts/build-ios-rust.sh
+
+      - name: Configure iOS Info.plist & force-load Rust static library
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          # 1. Add Local Network usage description (required on iOS 14+ for LAN UDP P2P discovery)
+          plist_path = Path("client-mobile/ios/Runner/Info.plist")
+          with plist_path.open("rb") as f:
+              plist = plistlib.load(f)
+          plist.setdefault("NSLocalNetworkUsageDescription", "用于局域网 P2P 发现与直连您的远程电脑")
+          plist.setdefault("CFBundleDisplayName", "RemoteControl")
+          with plist_path.open("wb") as f:
+              plistlib.dump(plist, f)
+
+          # 2. Force-load librc_mobile_ffi.a so DynamicLibrary.process() resolves all C-ABI symbols
+          xcconfigs = [
+              Path("client-mobile/ios/Flutter/Release.xcconfig"),
+              Path("client-mobile/ios/Flutter/Debug.xcconfig"),
+              Path("client-mobile/ios/Flutter/Profile.xcconfig"),
+          ]
+          link_flag = 'OTHER_LDFLAGS = $(inherited) -force_load "$(SRCROOT)/Runner/librc_mobile_ffi.a"'
+          for cfg in xcconfigs:
+              if cfg.exists():
+                  content = cfg.read_text(encoding="utf-8")
+                  if "librc_mobile_ffi.a" not in content:
+                      cfg.write_text(content.rstrip() + "\n" + link_flag + "\n", encoding="utf-8")
+          PY
+
+      - name: Build unsigned iOS Runner.app (no paid Apple Developer account required)
+        working-directory: client-mobile
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package Payload/Runner.app into RemoteControl-unsigned.ipa
+        run: |
+          mkdir -p dist/mobile/Payload
+          cp -R client-mobile/build/ios/iphoneos/Runner.app dist/mobile/Payload/Runner.app
+          cd dist/mobile
+          zip -qry RemoteControl-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh RemoteControl-unsigned.ipa
+
+      - name: Upload iOS Unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteControl-iOS-Unsigned-IPA
+          path: dist/mobile/RemoteControl-unsigned.ipa
+          retention-days: 30

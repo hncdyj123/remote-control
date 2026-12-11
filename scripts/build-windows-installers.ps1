@@ -9,7 +9,7 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 $ClientDir = Join-Path $RootDir "client-rust"
 $InstallerDir = Join-Path $ClientDir "installer"
 $DistWinDir = Join-Path $RootDir "dist\windows"
-$ClientExe = Join-Path $ClientDir "target\release\rc-client.exe"
+$ClientExe = Join-Path $RootDir "target\release\rc-client.exe"
 $IconPath = Join-Path $InstallerDir "app.ico"
 
 function Get-CargoPackageVersion {

@@ -1,10 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipboardPayload {
-    Text(String),
-    Files(Vec<PathBuf>),
-}
+pub use rc_core::platform::ClipboardPayload;
 
 /// Polls the local OS clipboard and emits changes while suppressing echoes of our own writes.
 pub struct ClipboardWatcher {
@@ -82,31 +78,6 @@ impl ClipboardWatcher {
             self.last_hash = Self::hash_payload(&ClipboardPayload::Files(paths.to_vec()));
         }
         ok
-    }
-}
-
-pub fn clipboard_stage_dir(seq: u32) -> PathBuf {
-    std::env::temp_dir()
-        .join("RemoteControlClip")
-        .join(format!("clip_{seq}"))
-}
-
-pub fn sanitize_file_name(name: &str) -> String {
-    let base = Path::new(name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file.bin");
-    let cleaned: String = base
-        .chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            _ => c,
-        })
-        .collect();
-    if cleaned.trim().is_empty() || cleaned == "." || cleaned == ".." {
-        "file.bin".to_string()
-    } else {
-        cleaned
     }
 }
 

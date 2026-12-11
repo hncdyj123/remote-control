@@ -1,20 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard_win;
-mod config;
-mod crypto;
 mod desktop_win;
-mod file_transfer;
-mod net;
-mod protocol;
+mod platform_win;
 mod service_win;
 mod tray_win;
 mod ui;
 
 use clap::Parser;
-use config::StorageManager;
 use desktop_win::init_dpi_awareness;
-use net::{spawn_network_engine, SharedAppState};
+use platform_win::{WindowsClipboardFactory, WindowsHostPlatform};
+use rc_core::config::StorageManager;
+use rc_core::net::{spawn_network_engine, SharedAppState};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -191,10 +188,15 @@ fn main() -> eframe::Result<()> {
         auth_error: None,
         viewer: None,
         incoming: None,
-        repaint_ctx: None,
+        repaint_callback: None,
     }));
 
-    let cmd_tx = spawn_network_engine(shared.clone(), storage.clone());
+    let cmd_tx = spawn_network_engine(
+        shared.clone(),
+        storage.clone(),
+        Arc::new(WindowsHostPlatform),
+        Arc::new(WindowsClipboardFactory),
+    );
     let (icon_rgba, icon_w, icon_h) = build_app_icon_rgba();
 
     let native_options = eframe::NativeOptions {

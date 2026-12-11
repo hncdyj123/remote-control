@@ -6,6 +6,19 @@ dist/**/rc-server-rust
 dist/**/*.jar
 dist/**/*.exe
 dist/**/*.msi
+dist/**/*.apk
+dist/**/*.ipa
+
+# Mobile (Flutter / Android / iOS generated & signing secrets)
+client-mobile/.dart_tool/
+client-mobile/.flutter-plugins
+client-mobile/.flutter-plugins-dependencies
+client-mobile/build/
+client-mobile/android/app/src/main/jniLibs/
+client-mobile/android/key.properties
+client-mobile/android/*.jks
+client-mobile/ios/Runner/librc_mobile_ffi.a
+client-mobile/ios/Runner/rc_mobile_ffi.h
 
 # IDE & OS
 .idea/

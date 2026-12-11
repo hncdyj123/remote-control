@@ -10,19 +10,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-use crate::config::{
+use rc_core::config::{
     AppConfig, CloseBehavior, ImageQualityPreset, SavedDevice, StorageManager, ThemeMode,
 };
+use rc_core::file_transfer::{
+    default_download_dir, format_file_size, list_directory, parent_directory, TransferDirection,
+    TransferStatus,
+};
+use rc_core::net::{AccountDeviceItem, LinkMode, SharedAppState, UiCommand};
+use rc_core::protocol::{PeerMessage, RemoteFileEntry};
 use crate::desktop_win::{
     desktop_work_area, egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba,
     set_autostart_enabled,
 };
-use crate::file_transfer::{
-    default_download_dir, format_file_size, list_directory, parent_directory, TransferDirection,
-    TransferStatus,
-};
-use crate::net::{AccountDeviceItem, LinkMode, SharedAppState, UiCommand};
-use crate::protocol::{PeerMessage, RemoteFileEntry};
 use crate::tray_win::{
     apply_windows_dark_mode, apply_windows_fluent_frame, find_current_thread_main_hwnd,
     native_hide_window, native_show_window, TrayController, TrayEvent,
@@ -243,7 +243,12 @@ impl RemoteControlApp {
             theme,
         ) = {
             let mut st = shared.lock().unwrap();
-            st.repaint_ctx = Some(cc.egui_ctx.clone());
+            let repaint_ctx = cc.egui_ctx.clone();
+            st.repaint_callback = Some(Arc::new(move || {
+                repaint_ctx.request_repaint();
+                repaint_ctx.request_repaint_of(ViewportId::from_hash_of("rc_incoming_floating_bar"));
+                repaint_ctx.request_repaint_of(ViewportId::from_hash_of("rc_file_manager_window"));
+            }));
             if cfg!(windows) {
                 st.config.auto_start = get_autostart_enabled();
             }
@@ -3730,7 +3735,11 @@ impl RemoteControlApp {
             new_frame,
         ) = viewer_snap;
 
-        if let Some((seq, color_img)) = new_frame {
+        if let Some((seq, decoded_frame)) = new_frame {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [decoded_frame.width as usize, decoded_frame.height as usize],
+                &decoded_frame.rgba,
+            );
             match &mut self.viewer_texture {
                 Some((cached_seq, tex)) if tex.size() == color_img.size => {
                     tex.set(color_img, TextureOptions::LINEAR);

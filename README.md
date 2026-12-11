@@ -44,21 +44,30 @@ flowchart LR
 
 ```text
 remote-control/
+├── Cargo.toml                    # Rust Workspace（rc-core / rc-mobile-ffi / client-rust）
 ├── README.md                     # 项目架构、协议与构建部署文档
 ├── AGENTS.md / CLAUDE.md         # 团队 Java 开发规范入口
 ├── .agents/ / .claude/           # java-dev-standards 规范与自动检查脚本
+├── .github/workflows/
+│   └── build-mobile.yml          # GitHub Actions 双端打包（Android APK + iOS 无签名 IPA）
+├── crates/
+│   ├── rc-core/                  # 跨平台核心库（协议、E2EE、P2P/中继引擎、文件传输、平台抽象）
+│   └── rc-mobile-ffi/            # 移动端 C-ABI FFI 桥接库（Android .so / iOS .a）
 ├── client-rust/                  # Rust 控制端+被控端二合一桌面客户端 (Windows 10+)
+├── client-mobile/                # Flutter 移动端主控客户端 (Android & iOS，手机控电脑)
 ├── server-rust/                  # Rust 版信令与中继服务器 (Tokio, 支持 Linux musl 静态编译)
 ├── server-java/                  # Java 版信令与中继服务器 (JDK 21 + Spring Boot 3 + Netty 4)
 │   ├── pmd-ruleset.xml           # 团队 PMD 7 静态代码检查规则集
 │   ├── rc-common/                # 公共响应封装、异常、常量、枚举、DTO/VO/Param
 │   ├── rc-service/               # 设备注册表、会话鉴权协调、中继令牌与统计服务
 │   └── rc-web/                   # Netty 信令/UDP探测/TCP中继服务与 HTTP 管理接口
-├── scripts/                      # Windows 一键编译与 Linux 发行包构建脚本
+├── scripts/                      # Windows / Android / iOS / Linux 一键构建与打包脚本
 └── dist/
-    └── linux/                    # 在 Windows 下预编译生成的 Linux 信令与中继服务器部署包
-        ├── rc-server-rust-linux-amd64/   # 零依赖 Linux 静态二进制 + 启动脚本/systemd 配置
-        └── rc-server-java-linux/         # 可执行 JAR + Linux 启停脚本/systemd 配置
+    ├── linux/                    # 在 Windows 下预编译生成的 Linux 信令与中继服务器部署包
+    │   ├── rc-server-rust-linux-amd64/   # 零依赖 Linux 静态二进制 + 启动脚本/systemd 配置
+    │   └── rc-server-java-linux/         # 可执行 JAR + Linux 启停脚本/systemd 配置
+    ├── windows/                  # Windows 客户端安装包与便携版
+    └── mobile/                   # Android APK 与 iOS 无签名 IPA 输出目录
 ```
 
 ---
@@ -83,10 +92,15 @@ Java 版服务端与 Rust 版服务端实现完全一致的网络协议，客户
 **方式 A：仅编译单文件绿色版**
 
 ```powershell
-cd client-rust
-cargo build --release
-# 产物路径: client-rust\target\release\rc-client.exe
+cargo build --release -p rc-client
+# 产物路径: target\release\rc-client.exe
 ```
+
+**移动端打包（Android APK / iOS 无签名 IPA，无需付费开发者账号）**
+
+详见 [`client-mobile/README.md`](./client-mobile/README.md)：
+- Android 本地打包：`powershell -ExecutionPolicy Bypass -File .\scripts\build-android-apk.ps1`
+- Android + iOS 云端打包：推送至 GitHub 后在 Actions 运行 `Build Mobile Apps`，下载 `RemoteControl-Android-APK` 与 `RemoteControl-iOS-Unsigned-IPA`（iOS 使用 Sideloadly / SideStore 搭配免费 Apple ID 自签安装）。
 
 **方式 B：一键打包 Windows `.exe` 安装包 + `.msi` 安装包 + 便携版**
 

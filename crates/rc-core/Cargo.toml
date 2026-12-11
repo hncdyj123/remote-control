@@ -1,0 +1,21 @@
+[package]
+name = "rc-core"
+version = "1.0.0"
+edition = "2021"
+description = "Cross-platform core protocol, E2EE crypto, P2P/relay engine and file transfer for RemoteControl"
+
+[dependencies]
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+x25519-dalek = { version = "2.0", features = ["static_secrets", "getrandom"] }
+chacha20poly1305 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+rand = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.10", features = ["v4"] }
+directories = "5.0"
+tracing = "0.1"

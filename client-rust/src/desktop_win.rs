@@ -1,26 +1,19 @@
 use egui::Key;
 use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
-use std::hash::{Hash, Hasher};
 use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::ImageQualityPreset;
-use crate::protocol::VideoTile;
+use rc_core::config::ImageQualityPreset;
+pub use rc_core::platform::{now_ms, CapturedFrame};
+use rc_core::protocol::VideoTile;
 
 static LAST_LOCAL_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PHYS_MOUSE_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static LAST_PHYS_MOUSE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
 const RC_SYNTHETIC_EXTRA_INFO: usize = 0x5243_5359;
-
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
 
 #[cfg(windows)]
 mod imp {
@@ -638,19 +631,6 @@ pub fn apply_text_input(text: &str) {
 
 pub fn trigger_ctrl_alt_del() -> Result<(), String> {
     crate::service_win::try_send_sas()
-}
-
-pub enum CapturedFrame {
-    Full {
-        width: u32,
-        height: u32,
-        jpeg_bytes: Vec<u8>,
-    },
-    Tiles {
-        frame_width: u32,
-        frame_height: u32,
-        tiles: Vec<VideoTile>,
-    },
 }
 
 const TILE_SIZE: u32 = 128;

@@ -1,0 +1,16 @@
+[package]
+name = "rc-mobile-ffi"
+version = "1.0.0"
+edition = "2021"
+description = "C-ABI FFI bridge exposing rc-core to Flutter (Android & iOS) mobile clients"
+
+[lib]
+name = "rc_mobile_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+rc-core = { path = "../rc-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["sync"] }
+tracing = "0.1"

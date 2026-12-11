@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::clipboard_win::sanitize_file_name;
+use crate::platform::sanitize_file_name;
 use crate::protocol::{PeerMessage, RemoteFileEntry};
 
 /// Maximum auto-prestage total size for Ctrl+C -> Ctrl+V seamless clipboard file sync (20 MB).

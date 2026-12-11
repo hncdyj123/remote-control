@@ -1,0 +1,324 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../ffi/rc_bindings.dart';
+import '../models/app_state.dart';
+
+class RcController extends ChangeNotifier {
+  RcMobileBindings? _bindings;
+  MobileAppState _state = const MobileAppState();
+  ThemeMode _themeMode = ThemeMode.system;
+
+  Timer? _stateTimer;
+  Timer? _frameTimer;
+
+  bool _initialized = false;
+  String? _initError;
+
+  int _lastToastSeq = 0;
+  int _lastRemoteClipSeq = 0;
+  int _lastFrameSeq = 0;
+  bool _decodingFrame = false;
+  ui.Image? _currentImage;
+
+  String? _pendingToast;
+
+  MobileAppState get state => _state;
+  ThemeMode get themeMode => _themeMode;
+  bool get initialized => _initialized;
+  String? get initError => _initError;
+  ui.Image? get currentImage => _currentImage;
+
+  String? consumePendingToast() {
+    final msg = _pendingToast;
+    _pendingToast = null;
+    return msg;
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    if (_themeMode == mode) return;
+    _themeMode = mode;
+    notifyListeners();
+  }
+
+  Future<void> initialize() async {
+    if (_initialized) return;
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final dataDir = Directory('${dir.path}${Platform.pathSeparator}rc-data');
+      if (!dataDir.existsSync()) {
+        dataDir.createSync(recursive: true);
+      }
+
+      final osLabel = Platform.isAndroid
+          ? 'Android'
+          : Platform.isIOS
+              ? 'iOS'
+              : Platform.operatingSystem;
+      final deviceLabel = Platform.isAndroid
+          ? 'Android 手机'
+          : Platform.isIOS
+              ? 'iPhone'
+              : '移动设备';
+
+      final bindings = RcMobileBindings.open();
+      final rc = bindings.init(
+        dataDir: dataDir.path,
+        osName: osLabel,
+        deviceName: deviceLabel,
+      );
+      if (rc != 0) {
+        _initError = '内核初始化失败 (code=$rc)';
+        notifyListeners();
+        return;
+      }
+      _bindings = bindings;
+      _initialized = true;
+      _pollState();
+
+      _stateTimer = Timer.periodic(
+        const Duration(milliseconds: 220),
+        (_) => _pollState(),
+      );
+      _frameTimer = Timer.periodic(
+        const Duration(milliseconds: 16),
+        (_) => _pollFrame(),
+      );
+      notifyListeners();
+    } catch (e) {
+      _initError = '加载 Rust 内核动态库失败: $e';
+      notifyListeners();
+    }
+  }
+
+  void _pollState() {
+    final b = _bindings;
+    if (b == null) return;
+    try {
+      final raw = b.getStateJson();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      final next = MobileAppState.fromJson(decoded);
+
+      if (next.toastSeq != _lastToastSeq &&
+          next.toastMessage != null &&
+          next.toastMessage!.isNotEmpty) {
+        _lastToastSeq = next.toastSeq;
+        _pendingToast = next.toastMessage;
+      }
+
+      if (next.remoteClipboardSeq != _lastRemoteClipSeq &&
+          next.remoteClipboardSeq > 0) {
+        _lastRemoteClipSeq = next.remoteClipboardSeq;
+        final text = b.takeRemoteClipboardText();
+        if (text != null && text.isNotEmpty) {
+          Clipboard.setData(ClipboardData(text: text));
+        }
+      }
+
+      if (next.viewer == null && _currentImage != null) {
+        _currentImage?.dispose();
+        _currentImage = null;
+        _lastFrameSeq = 0;
+      }
+
+      _state = next;
+      notifyListeners();
+    } catch (_) {
+      // Ignore transient parse errors during shutdown
+    }
+  }
+
+  void _pollFrame() {
+    final b = _bindings;
+    if (b == null || _state.viewer == null || _decodingFrame) return;
+    final frame = b.takeLatestFrame(_lastFrameSeq);
+    if (frame == null) return;
+
+    _lastFrameSeq = frame.seq;
+    _decodingFrame = true;
+    ui.decodeImageFromPixels(
+      frame.rgba,
+      frame.width,
+      frame.height,
+      ui.PixelFormat.rgba8888,
+      (ui.Image img) {
+        final prev = _currentImage;
+        _currentImage = img;
+        _decodingFrame = false;
+        notifyListeners();
+        // Dispose old GPU texture after scheduling repaint
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          prev?.dispose();
+        });
+      },
+    );
+  }
+
+  // ---- Account & Settings ----
+  void login({
+    required String serverHost,
+    required int httpPort,
+    required String username,
+    required String password,
+  }) {
+    _bindings?.login(
+      serverHost: serverHost,
+      httpPort: httpPort,
+      username: username,
+      password: password,
+    );
+    _pollState();
+  }
+
+  void logout() {
+    _bindings?.logout();
+    _pollState();
+  }
+
+  void updateNetworkConfig({
+    String serverHost = '',
+    int httpPort = 0,
+    bool? forceRelay,
+    int? qualityPreset,
+  }) {
+    _bindings?.updateNetworkConfig(
+      serverHost: serverHost,
+      httpPort: httpPort,
+      forceRelay: forceRelay == null ? -1 : (forceRelay ? 1 : 0),
+      qualityPreset: qualityPreset ?? -1,
+    );
+    _pollState();
+  }
+
+  void refreshDevices() {
+    _bindings?.refreshDevices();
+    _pollState();
+  }
+
+  void updateDeviceRemark(String deviceId, String remark) {
+    _bindings?.updateDeviceRemark(deviceId, remark);
+    _pollState();
+  }
+
+  void unbindDevice(String deviceId) {
+    _bindings?.unbindDevice(deviceId);
+    _pollState();
+  }
+
+  void removeSavedDevice(String deviceId) {
+    _bindings?.removeSavedDevice(deviceId);
+    _pollState();
+  }
+
+  void clearHistory() {
+    _bindings?.clearHistory();
+    _pollState();
+  }
+
+  // ---- Remote Control Session ----
+  void connect(String targetId, String rawCode) {
+    _bindings?.connect(targetId, rawCode);
+    _pollState();
+  }
+
+  void disconnect() {
+    _bindings?.disconnect();
+    _pollState();
+  }
+
+  void sendPointerMove(double normX, double normY) {
+    _bindings?.sendPointerMove(normX, normY);
+  }
+
+  void sendPointerButton(
+    double normX,
+    double normY, {
+    required int button,
+    required bool pressed,
+  }) {
+    _bindings?.sendPointerButton(normX, normY, button: button, pressed: pressed);
+  }
+
+  void sendClick(double normX, double normY, {int button = 0}) {
+    final b = _bindings;
+    if (b == null) return;
+    b.sendPointerButton(normX, normY, button: button, pressed: true);
+    b.sendPointerButton(normX, normY, button: button, pressed: false);
+  }
+
+  void sendDoubleClick(double normX, double normY) {
+    sendClick(normX, normY, button: 0);
+    Future<void>.delayed(const Duration(milliseconds: 55), () {
+      sendClick(normX, normY, button: 0);
+    });
+  }
+
+  void sendPointerWheel(int deltaY) {
+    _bindings?.sendPointerWheel(deltaY);
+  }
+
+  void sendKeyAction(int vkCode, bool pressed) {
+    _bindings?.sendKeyAction(vkCode, pressed);
+  }
+
+  void sendKeyTap(int vkCode) {
+    final b = _bindings;
+    if (b == null) return;
+    b.sendKeyAction(vkCode, true);
+    b.sendKeyAction(vkCode, false);
+  }
+
+  void sendCombo(List<int> modifiers, int keyVk) {
+    final b = _bindings;
+    if (b == null) return;
+    for (final m in modifiers) {
+      b.sendKeyAction(m, true);
+    }
+    b.sendKeyAction(keyVk, true);
+    b.sendKeyAction(keyVk, false);
+    for (final m in modifiers.reversed) {
+      b.sendKeyAction(m, false);
+    }
+  }
+
+  void sendTextInput(String text) {
+    if (text.isEmpty) return;
+    _bindings?.sendTextInput(text);
+  }
+
+  void sendCtrlAltDel() {
+    _bindings?.sendCtrlAltDel();
+  }
+
+  void setQuality(int presetIdx) {
+    _bindings?.setQuality(presetIdx);
+    _pollState();
+  }
+
+  void setFrameRate(int maxFps) {
+    _bindings?.setFrameRate(maxFps);
+  }
+
+  Future<bool> pushLocalClipboardToRemote() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) return false;
+    _bindings?.pushClipboardText(text);
+    return true;
+  }
+
+  @override
+  void dispose() {
+    _stateTimer?.cancel();
+    _frameTimer?.cancel();
+    _currentImage?.dispose();
+    super.dispose();
+  }
+}

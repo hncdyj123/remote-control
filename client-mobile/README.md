@@ -68,15 +68,55 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-android-apk.ps1
 
 ### 2. iOS 无签名 IPA（无 Mac、无 $99 付费开发者账号）
 
-1. **云端编译无签名 `.ipa`**
-   - 在 GitHub 仓库进入 `Actions -> Build Mobile Apps (Android APK & iOS Unsigned IPA)` 手动触发（或推送 `v*` 标签自动触发）。
-   - 工作流在 `macos-latest` Runner 上交叉编译 `aarch64-apple-ios` 静态库 `librc_mobile_ffi.a`，注入局域网权限说明与粉色 AppIcon，执行 `flutter build ios --release --no-codesign`，输出 `RemoteControl-unsigned.ipa`（Artifact：`RemoteControl-iOS-Unsigned-IPA`）。
-2. **安装到 iPhone**
-   - **Sideloadly（Windows/macOS 通用，最简单）**：下载 [Sideloadly](https://sideloadly.io/)，USB 连接 iPhone，拖入 `RemoteControl-unsigned.ipa`，使用**普通免费 Apple ID** 签名安装（每 7 天续签一次，单机最多 3 个自签应用）。
-   - **SideStore（免电脑无线续签）**：首次用电脑装好 [SideStore](https://sidestore.io/) 后，可在 iPhone 本地导入 `.ipa` 并一键续签。
-   - **TrollStore（旧系统永久免签）**：若设备为支持的旧版 iOS，可直接免签永久安装，无需 Apple ID。
-3. **首次运行配置**
-   - 前往 iPhone `设置 -> 通用 -> VPN与设备管理` 信任对应证书后即可启动；首次在局域网直连电脑时请允许“本地网络”权限。
+#### 第一步：云端编译并下载无签名 `.ipa`
+
+- 在 GitHub 仓库进入 `Actions -> Build Mobile Apps (Android APK & iOS Unsigned IPA) -> Run workflow` 手动触发（或推送 `v*` 标签自动触发）。
+- 工作流在 `macos-latest` Runner 上交叉编译 `aarch64-apple-ios` 静态库 `librc_mobile_ffi.a`，自动注入局域网权限说明与粉色 AppIcon，执行 `flutter build ios --release --no-codesign`，生成 Artifact `RemoteControl-iOS-Unsigned-IPA`。
+- 下载后解压得到 `RemoteControl-unsigned.ipa`（注意使用解压后的 `.ipa` 文件，而不是外层 `.zip`）。
+
+#### 第二步：高版本 iOS（iOS 17.1+ / 18+ / 26+ / 27+）安装方法
+
+高版本 iOS 无法使用 TrollStore 永久免签，在没有 $99 付费开发者账号和 Mac 的情况下，推荐以下方案：
+
+**方案 A：Windows + Sideloadly 免费 Apple ID 自签（最稳妥、推荐）**
+
+> 免费 Apple ID 签名每 **7 天**需续签一次，单台 iPhone 最多同时安装 3 个自签应用；建议使用备用免费 Apple ID 与主力 iCloud 隔离。
+
+1. **安装工具与驱动**：下载并安装 [Sideloadly](https://sideloadly.io/)。若电脑尚未安装 Apple 驱动，按官网提示安装 **Apple 官网独立安装包版 iTunes 与 iCloud**（**不要安装 Microsoft Store 商店版**），安装后登录一次 iCloud 以初始化本地组件。
+2. **连接设备**：用数据线将 iPhone 连接至 Windows，手机弹窗点击“信任此电脑”并输入锁屏密码，确认 Sideloadly 的 `iDevice` 栏已识别到设备。
+3. **选择本地验证模式（防网络超时）**：展开 `Advanced Options`，将 `Anisette Option` 设为 **Local Anisette**（直接利用本机 iTunes/iCloud 生成验证数据，不依赖远程验证服务器）。
+4. **签名并安装**：将 `RemoteControl-unsigned.ipa` 拖入左侧 IPA 区域，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 下自动续签，后续无需插线），点击 **Start** 并按提示输入密码及双重认证（2FA）验证码，等待进度条显示 `Done.`。
+
+**方案 B：SideStore（脱离电脑、手机端无线续签）**
+
+- 适合经常外出、电脑不在身边续期的场景。
+- 首次在 Windows 上使用 [SideStore](https://sidestore.io/) 配套的 `iLoader` + 免费 Apple ID 将 SideStore 装到 iPhone，之后把 `RemoteControl-unsigned.ipa` 传到手机导入 SideStore，开启配套 `LocalDevVPN` 即可直接在手机端完成 7 天无线续签。
+
+**方案 C：其他可选方案**
+
+- **第三方个人 UDID 证书分签**：购买绑定本机 UDID 的个人签名证书（通常一年有效、无 3 个应用上限，适合长期免续签自用）。
+- **TrollStore（仅限旧版系统）**：若测试机为 iOS 14.0–16.6.1 / 部分 17.0，可直接导入无签名 `.ipa` 永久免签安装，无需 Apple ID。
+
+#### 第三步：高版本 iOS 首次启动必做配置
+
+1. **信任开发者证书**：打开 iPhone `设置 -> 通用 -> VPN与设备管理`，点开对应 Apple ID 证书并点击 **信任**。
+2. **开启开发者模式（高版本 iOS 必做）**：前往 `设置 -> 隐私与安全性`，滑到底部打开 **开发者模式**，按提示重启手机并在重启后的弹窗中点击 **打开**（若此前看不到该选项，完成连电脑安装后即会自动出现）。
+3. **授予本地网络权限**：打开桌面粉色图标的 **RemoteControl**，首次弹出“想查找并连接到本地网络上的设备”时点击 **允许**（用于局域网 UDP P2P 直连），随后填入服务器地址、认证端口（默认 `21115`）及账号密码登录。
+
+#### 常见报错排障：`Failed to get anisette data` / `tls handshake eof`
+
+使用 `iLoader`（底层 `isideload`）登录 Apple ID 时，如遇到如下报错：
+
+```text
+Failed to get anisette data for login
+Timed out connecting to provisioning socket. Try a different anisette server.
+IO error: tls handshake eof
+```
+
+说明程序连接远程 Anisette v3 验证服务器在 TLS 握手阶段超时或被中断，可按以下任一方式解决：
+
+1. **开启代理 TUN 模式并切换 Anisette 节点**：Rust 命令行/GUI 工具默认不走 Windows 系统 HTTP 代理，请在代理客户端中开启 **TUN / 虚拟网卡模式**，然后在 iLoader 右上角 `Settings -> Anisette Server` 更换其他 v3 服务器（如 `https://ani.sidestore.app`、`https://ani.sidestore.zip`、`https://ani.jkcoxson.com`、`https://ani.npeg.us`），重启 iLoader 后重试登录。
+2. **改用 Sideloadly 的 `Local Anisette` 模式**：按上方 **方案 A** 使用本机独立版 iTunes + iCloud 进行本地验证，彻底绕开远程 Anisette 服务器。
 
 ---
 

@@ -199,18 +199,27 @@ jobs:
                   if px > 0:
                       write_pink_icon_png(icon_dir / fname, px)
 
-          # 3. Force-load librc_mobile_ffi.a so DynamicLibrary.process() resolves all C-ABI symbols
+          # 3. Force-load librc_mobile_ffi.a and preserve global C-ABI symbols in Release builds
+          #    so Dart's DynamicLibrary.process() (dlsym) can resolve all rc_mobile_* functions.
           xcconfigs = [
               Path("client-mobile/ios/Flutter/Release.xcconfig"),
               Path("client-mobile/ios/Flutter/Debug.xcconfig"),
               Path("client-mobile/ios/Flutter/Profile.xcconfig"),
           ]
-          link_flag = 'OTHER_LDFLAGS = $(inherited) -force_load "$(SRCROOT)/Runner/librc_mobile_ffi.a"'
+          extra_lines = [
+              'OTHER_LDFLAGS = $(inherited) -force_load "$(SRCROOT)/Runner/librc_mobile_ffi.a" -Wl,-export_dynamic',
+              'DEAD_CODE_STRIPPING = NO',
+              'STRIP_STYLE = non-global',
+              'STRIP_INSTALLED_PRODUCT = NO',
+          ]
           for cfg in xcconfigs:
               if cfg.exists():
                   content = cfg.read_text(encoding="utf-8")
                   if "librc_mobile_ffi.a" not in content:
-                      cfg.write_text(content.rstrip() + "\n" + link_flag + "\n", encoding="utf-8")
+                      cfg.write_text(
+                          content.rstrip() + "\n" + "\n".join(extra_lines) + "\n",
+                          encoding="utf-8",
+                      )
           PY
 
       - name: Build unsigned iOS Runner.app (no paid Apple Developer account required)
@@ -218,6 +227,16 @@ jobs:
         run: |
           flutter pub get
           flutter build ios --release --no-codesign
+
+      - name: Verify Rust FFI symbols are exported in Runner binary
+        run: |
+          RUNNER_BIN="client-mobile/build/ios/iphoneos/Runner.app/Runner"
+          echo "==> Checking exported rc_mobile_* symbols in $RUNNER_BIN"
+          nm -gU "$RUNNER_BIN" | grep "rc_mobile_"
+          nm -gU "$RUNNER_BIN" | grep -q "rc_mobile_init" || {
+            echo "ERROR: rc_mobile_init symbol missing from Runner binary!" >&2
+            exit 1
+          }
 
       - name: Package Payload/Runner.app into RemoteControl-unsigned.ipa
         run: |

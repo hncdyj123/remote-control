@@ -17,6 +17,7 @@ cargo build \
   --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p rc-mobile-ffi \
   --release \
+  --config 'profile.release.strip=false' \
   --target aarch64-apple-ios
 
 STATIC_LIB="$ROOT_DIR/target/aarch64-apple-ios/release/librc_mobile_ffi.a"
@@ -26,6 +27,11 @@ if [ ! -f "$STATIC_LIB" ]; then
   echo "ERROR: Expected static library not found at $STATIC_LIB" >&2
   exit 1
 fi
+
+nm -gU "$STATIC_LIB" | grep -q "rc_mobile_init" || {
+  echo "ERROR: rc_mobile_init symbol missing from $STATIC_LIB" >&2
+  exit 1
+}
 
 echo "==> [3/3] Copying librc_mobile_ffi.a and header into $IOS_RUNNER_DIR..."
 mkdir -p "$IOS_RUNNER_DIR"

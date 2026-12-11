@@ -5,12 +5,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
-$ClientExe = "$RootDir\client-rust\target\release\rc-client.exe"
+$ClientExe = "$RootDir\target\release\rc-client.exe"
 
 if (-not (Test-Path $ClientExe)) {
     Write-Host "Building rc-client.exe..." -ForegroundColor Cyan
-    Push-Location "$RootDir\client-rust"
-    cargo build --release
+    Push-Location $RootDir
+    cargo build --release -p rc-client
     Pop-Location
 }
 

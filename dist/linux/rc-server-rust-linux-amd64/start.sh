@@ -8,7 +8,9 @@ export RC_BIND_HOST="${RC_BIND_HOST:-0.0.0.0}"
 export RC_SIGNAL_PORT="${RC_SIGNAL_PORT:-21116}"
 export RC_RELAY_PORT="${RC_RELAY_PORT:-21117}"
 export RC_HTTP_PORT="${RC_HTTP_PORT:-21115}"
-export RC_RELAY_SECRET="${RC_RELAY_SECRET:-rc-default-hmac-secret-2026}"
+# Leave RC_RELAY_SECRET / RC_AUTH_SECRET unset to auto-generate and persist strong random secrets on first run
+if [ -n "${RC_RELAY_SECRET:-}" ]; then export RC_RELAY_SECRET; fi
+if [ -n "${RC_AUTH_SECRET:-}" ]; then export RC_AUTH_SECRET; fi
 
 mkdir -p logs
 nohup ./rc-server-rust > logs/rc-server-rust.log 2>&1 &

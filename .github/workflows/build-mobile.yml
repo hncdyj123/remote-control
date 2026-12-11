@@ -81,7 +81,7 @@ jobs:
         working-directory: client-mobile
         run: |
           flutter pub get
-          flutter build apk --release --split-per-abi
+          flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
           mkdir -p ../dist/mobile
           cp build/app/outputs/flutter-apk/*.apk ../dist/mobile/
 

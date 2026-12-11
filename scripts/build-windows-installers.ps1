@@ -115,8 +115,7 @@ function Find-Iscc {
     $candidates += @(
         "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-        "D:\devtools\InnoSetup6\ISCC.exe"
+        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
     )
     foreach ($p in $candidates) {
         if ($p -and (Test-Path $p)) { return $p }
@@ -136,8 +135,7 @@ function Find-WixBin {
     $candidates += @(
         "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin",
         "${env:ProgramFiles(x86)}\WiX Toolset v3.11\bin",
-        "${env:ProgramFiles}\WiX Toolset v3.14\bin",
-        "D:\devtools\wix314"
+        "${env:ProgramFiles}\WiX Toolset v3.14\bin"
     )
     foreach ($dir in $candidates) {
         if ($dir -and (Test-Path (Join-Path $dir "candle.exe")) -and (Test-Path (Join-Path $dir "light.exe"))) {

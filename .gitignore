@@ -21,6 +21,15 @@ client-mobile/android/*.jks
 client-mobile/ios/Runner/librc_mobile_ffi.a
 client-mobile/ios/Runner/rc_mobile_ffi.h
 
+# Local AI agent rules & skills
+.agents/
+.claude/
+AGENTS.md
+CLAUDE.md
+
+# Runtime data & secrets
+**/store.json
+
 # IDE & OS
 .idea/
 *.iml

@@ -13,37 +13,39 @@ $AndroidDir = Join-Path $MobileDir "android"
 $JniLibsDir = Join-Path $AndroidDir "app\src\main\jniLibs"
 $DistMobileDir = Join-Path $RootDir "dist\mobile"
 
-# Ensure local toolchains (D:\devtools, JDK 21) are configured even in non-login shells
-if ((Test-Path "D:\devtools\rustup") -and -not $env:RUSTUP_HOME) {
-    $env:RUSTUP_HOME = "D:\devtools\rustup"
-}
-if ((Test-Path "D:\devtools\cargo") -and -not $env:CARGO_HOME) {
-    $env:CARGO_HOME = "D:\devtools\cargo"
-    $env:Path = "D:\devtools\cargo\bin;$env:Path"
-}
-if ((Test-Path "D:\Program Files\Java\jdk-21.0.2") -and -not $env:JAVA_HOME) {
-    $env:JAVA_HOME = "D:\Program Files\Java\jdk-21.0.2"
-    $env:Path = "$env:JAVA_HOME\bin;$env:Path"
-}
-if ((Test-Path "D:\devtools\android-sdk") -and -not $env:ANDROID_HOME) {
-    $env:ANDROID_HOME = "D:\devtools\android-sdk"
-    $env:ANDROID_SDK_ROOT = "D:\devtools\android-sdk"
-    $env:Path = "D:\devtools\android-sdk\platform-tools;D:\devtools\android-sdk\cmdline-tools\latest\bin;$env:Path"
-}
-if ((Test-Path "D:\devtools\android-sdk\ndk") -and -not $env:ANDROID_NDK_HOME) {
-    $latestNdk = Get-ChildItem "D:\devtools\android-sdk\ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
-    if ($latestNdk) {
-        $env:ANDROID_NDK_HOME = $latestNdk.FullName
+# Inherit persisted Windows User environment variables when launched from a non-login shell
+foreach ($varName in @(
+    "RUSTUP_HOME", "CARGO_HOME", "JAVA_HOME",
+    "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_NDK_HOME",
+    "PUB_CACHE", "GRADLE_USER_HOME",
+    "FLUTTER_STORAGE_BASE_URL", "PUB_HOSTED_URL"
+)) {
+    if (-not (Get-Item "Env:$varName" -ErrorAction SilentlyContinue)) {
+        $userVal = [Environment]::GetEnvironmentVariable($varName, "User")
+        if ($userVal) {
+            Set-Item "Env:$varName" -Value $userVal
+        }
     }
 }
-if ((Test-Path "D:\devtools\flutter\bin") -and -not (Get-Command flutter -ErrorAction SilentlyContinue)) {
-    $env:Path = "D:\devtools\flutter\bin;$env:Path"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath) {
+    foreach ($entry in ($userPath -split ";")) {
+        if ($entry -and ($env:Path -notlike "*$entry*")) {
+            $env:Path = "$entry;$env:Path"
+        }
+    }
 }
-if (-not $env:PUB_CACHE -and (Test-Path "D:\devtools")) {
-    $env:PUB_CACHE = "D:\devtools\pub-cache"
+if ($env:ANDROID_HOME -and -not $env:ANDROID_SDK_ROOT) {
+    $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 }
-if (-not $env:GRADLE_USER_HOME -and (Test-Path "D:\devtools")) {
-    $env:GRADLE_USER_HOME = "D:\devtools\gradle"
+if ($env:ANDROID_HOME -and -not $env:ANDROID_NDK_HOME) {
+    $ndkRoot = Join-Path $env:ANDROID_HOME "ndk"
+    if (Test-Path $ndkRoot) {
+        $latestNdk = Get-ChildItem $ndkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+        if ($latestNdk) {
+            $env:ANDROID_NDK_HOME = $latestNdk.FullName
+        }
+    }
 }
 if (-not $env:USERPROFILE) {
     $env:USERPROFILE = [Environment]::GetFolderPath("UserProfile")
@@ -53,12 +55,6 @@ if (-not $env:LOCALAPPDATA -and $env:USERPROFILE) {
 }
 if (-not $env:APPDATA -and $env:USERPROFILE) {
     $env:APPDATA = Join-Path $env:USERPROFILE "AppData\Roaming"
-}
-if (-not $env:FLUTTER_STORAGE_BASE_URL) {
-    $env:FLUTTER_STORAGE_BASE_URL = "https://storage.flutter-io.cn"
-}
-if (-not $env:PUB_HOSTED_URL) {
-    $env:PUB_HOSTED_URL = "https://pub.flutter-io.cn"
 }
 if (-not $env:HTTP_PROXY) {
     $reg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
@@ -154,7 +150,13 @@ if (-not $DebugApk -and -not (Test-Path $KeystorePath)) {
     $keytool = Get-Command "keytool" -ErrorAction SilentlyContinue
     if ($keytool) {
         Write-Host "==> [3/4] Generating free local self-signed Android keystore..." -ForegroundColor Cyan
-        $storePass = "rcmobile2026"
+        $storePass = if ($env:RC_KEYSTORE_PASS) {
+            $env:RC_KEYSTORE_PASS
+        } else {
+            $rngBytes = New-Object byte[] 16
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rngBytes)
+            ([System.BitConverter]::ToString($rngBytes) -replace "-", "").ToLowerInvariant()
+        }
         & keytool -genkeypair -v `
             -keystore $KeystorePath `
             -keyalg RSA `
@@ -165,13 +167,9 @@ if (-not $DebugApk -and -not (Test-Path $KeystorePath)) {
             -keypass $storePass `
             -dname "CN=RemoteControl, OU=Mobile, O=RC, L=Local, ST=Local, C=CN"
         if ($LASTEXITCODE -eq 0) {
-            $props = @"
-storePassword=$storePass
-keyPassword=$storePass
-keyAlias=rc_mobile
-storeFile=rc-release-keystore.jks
-"@
-            Set-Content -Path $KeyPropsPath -Value $props -Encoding UTF8
+            $props = "storePassword=$storePass`nkeyPassword=$storePass`nkeyAlias=rc_mobile`nstoreFile=rc-release-keystore.jks`n"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($KeyPropsPath, $props, $utf8NoBom)
             Write-Host "    Self-signed keystore created at $KeystorePath (never commit this file)." -ForegroundColor DarkGray
         }
     }
@@ -186,8 +184,10 @@ try {
 
     if ($DebugApk) {
         flutter build apk --debug
+    } elseif ($Abi -eq "arm64-v8a") {
+        flutter build apk --release --split-per-abi --target-platform android-arm64
     } else {
-        flutter build apk --release --split-per-abi
+        flutter build apk --release --split-per-abi --target-platform android-arm,android-arm64
     }
     if ($LASTEXITCODE -ne 0) { throw "flutter build apk failed" }
 } finally {

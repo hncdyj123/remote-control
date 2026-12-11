@@ -70,8 +70,24 @@ mod imp {
         }
     }
 
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+
+    pub fn lock_workstation() -> Result<(), String> {
+        unsafe {
+            if LockWorkStation() != 0 {
+                Ok(())
+            } else {
+                Err("调用 LockWorkStation 锁屏失败".to_string())
+            }
+        }
+    }
+
     /// Returns the primary monitor's usable desktop work area `(left, top, right, bottom)`
     /// in physical pixels (automatically excluding the Windows taskbar).
+    #[allow(dead_code)]
     pub fn desktop_work_area() -> (i32, i32, i32, i32) {
         unsafe {
             let mut rc = RECT {
@@ -581,12 +597,15 @@ mod imp {
     pub fn capture_screen_rgb_direct(_max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
         Err("当前仅实现 Windows 桌面采集".to_string())
     }
+    pub fn lock_workstation() -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub use imp::{
     apply_key_action_direct, apply_pointer_button_direct, apply_pointer_move_direct,
     apply_pointer_wheel_direct, apply_text_input_direct, capture_screen_rgb_direct,
-    desktop_work_area, get_autostart_enabled, init_dpi_awareness, poll_local_user_activity,
+    get_autostart_enabled, init_dpi_awareness, lock_workstation, poll_local_user_activity,
     screen_dimensions, set_autostart_enabled,
 };
 

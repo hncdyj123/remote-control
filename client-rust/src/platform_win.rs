@@ -9,8 +9,8 @@ use rc_core::platform::{
 use crate::clipboard_win::ClipboardWatcher;
 use crate::desktop_win::{
     apply_key_action, apply_pointer_button, apply_pointer_move, apply_pointer_wheel,
-    apply_text_input, poll_local_user_activity, screen_dimensions, trigger_ctrl_alt_del,
-    FrameCapturePipeline,
+    apply_text_input, lock_workstation, poll_local_user_activity, screen_dimensions,
+    trigger_ctrl_alt_del, FrameCapturePipeline,
 };
 
 struct WindowsFrameCapturer {
@@ -74,6 +74,10 @@ impl HostPlatform for WindowsHostPlatform {
 
     fn trigger_ctrl_alt_del(&self) -> Result<(), String> {
         trigger_ctrl_alt_del()
+    }
+
+    fn lock_screen(&self) -> Result<(), String> {
+        lock_workstation()
     }
 }
 

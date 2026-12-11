@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 pub enum TrayEvent {
     ShowMainWindow,
     CopyDeviceId,
+    DisconnectIncoming,
     ExitApplication,
 }
 
-/// Generates a crisp 32x32 RGBA Windows Fluent-style remote control icon.
-pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+fn build_icon_rgba_with_palette(top_rgb: (f32, f32, f32), bot_rgb: (f32, f32, f32)) -> (Vec<u8>, u32, u32) {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
 
@@ -19,7 +19,7 @@ pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
             let fy = y as f32 + 0.5;
             let idx = (y * size + x) * 4;
 
-            // Rounded square background: [2..30] with corner radius 7
+            // Rounded square background: [2..30] with corner radius 6.5
             let half = 14.0f32;
             let cx = (fx - 16.0).abs();
             let cy = (fy - 16.0).abs();
@@ -30,16 +30,15 @@ pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
 
             if dist <= 0.5 {
                 let alpha = (0.5 - dist).clamp(0.0, 1.0);
-                // Smooth Fluent Blue vertical gradient (#0E78D5 -> #005AA8)
                 let t = (fy / 32.0).clamp(0.0, 1.0);
-                let mut red = (14.0 * (1.0 - t) + 0.0 * t) as u8;
-                let mut green = (120.0 * (1.0 - t) + 90.0 * t) as u8;
-                let mut blue = (213.0 * (1.0 - t) + 168.0 * t) as u8;
+                let mut red = (top_rgb.0 * (1.0 - t) + bot_rgb.0 * t) as u8;
+                let mut green = (top_rgb.1 * (1.0 - t) + bot_rgb.1 * t) as u8;
+                let mut blue = (top_rgb.2 * (1.0 - t) + bot_rgb.2 * t) as u8;
 
-                // Inner crisp white monitor outline: x in [7..25], y in [8..20], border 2px
+                // Inner crisp white monitor outline: x in [7..24], y in [8..19], border 2px
                 let on_monitor_outer = x >= 7 && x <= 24 && y >= 8 && y <= 19;
                 let in_monitor_inner = x >= 9 && x <= 22 && y >= 10 && y <= 17;
-                // Monitor stand: x in [14..17], y in [20..22] and base x in [11..20], y in [22..23]
+                // Monitor stand
                 let on_stand = (x >= 14 && x <= 17 && y >= 20 && y <= 22)
                     || (x >= 11 && x <= 20 && y >= 22 && y <= 23);
                 // Small active link dot inside screen
@@ -62,6 +61,16 @@ pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     }
 
     (rgba, size as u32, size as u32)
+}
+
+/// Generates a crisp 32x32 RGBA rose-pink remote control icon matching the desktop & mobile theme (#E03B56 -> #CA2E48).
+pub fn build_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    build_icon_rgba_with_palette((224.0, 59.0, 86.0), (202.0, 46.0, 72.0))
+}
+
+/// Generates a vivid amber-orange 32x32 RGBA tray alert icon used when this PC is actively being controlled.
+pub fn build_controlled_icon_rgba() -> (Vec<u8>, u32, u32) {
+    build_icon_rgba_with_palette((245.0, 158.0, 11.0), (217.0, 119.0, 6.0))
 }
 
 #[cfg(windows)]
@@ -96,7 +105,8 @@ mod imp {
         ) -> HANDLE;
     }
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -113,12 +123,11 @@ mod imp {
     const MENU_ID_SHOW: usize = 1001;
     const MENU_ID_COPY_ID: usize = 1002;
     const MENU_ID_EXIT: usize = 1003;
+    const MENU_ID_DISCONNECT_INCOMING: usize = 1004;
 
     static INSTANCE_TRAY_WINDOW_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 =
         std::sync::atomic::AtomicU32::new(0);
-    static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
-    static TRAY_TOOLTIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
     pub struct SingleInstanceGuard {
         handle: HANDLE,
@@ -187,7 +196,6 @@ mod imp {
                 let _ = PostMessageW(tray_hwnd, WM_SHOW_EXISTING_INSTANCE, 0, 0);
                 return;
             }
-            // Fallback: if tray host window is not created yet, try main window title directly
             let wide_main = to_wide_null("远程控制");
             let main_hwnd = FindWindowW(std::ptr::null(), wide_main.as_ptr());
             if !main_hwnd.is_null() {
@@ -203,6 +211,10 @@ mod imp {
         exit_callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
         main_hwnd: AtomicIsize,
         tray_hwnd: AtomicIsize,
+        normal_hicon: AtomicIsize,
+        controlled_hicon: AtomicIsize,
+        normal_tooltip: Mutex<String>,
+        incoming_status: Mutex<Option<(String, String)>>,
         shutting_down: AtomicBool,
     }
 
@@ -211,6 +223,62 @@ mod imp {
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn copy_wide_into(dst: &mut [u16], text: &str) {
+        dst.fill(0);
+        if dst.is_empty() || text.is_empty() {
+            return;
+        }
+        let wide = to_wide_null(text);
+        let max_copy = dst.len().saturating_sub(1).min(wide.len().saturating_sub(1));
+        dst[..max_copy].copy_from_slice(&wide[..max_copy]);
+    }
+
+    fn apply_tray_icon_state(hwnd: HWND, st: &TraySharedState, show_balloon: bool) {
+        if hwnd.is_null() {
+            return;
+        }
+        let incoming = st.incoming_status.lock().unwrap().clone();
+        let normal_tip = st.normal_tooltip.lock().unwrap().clone();
+        let normal_icon = st.normal_hicon.load(Ordering::Relaxed) as HICON;
+        let controlled_icon = st.controlled_hicon.load(Ordering::Relaxed) as HICON;
+
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+
+            if let Some((ctrl_name, mode_lbl)) = incoming {
+                nid.hIcon = if !controlled_icon.is_null() {
+                    controlled_icon
+                } else {
+                    normal_icon
+                };
+                let tip = format!("远程控制 - 正在被 {} 控制", ctrl_name);
+                copy_wide_into(&mut nid.szTip, &tip);
+                if show_balloon {
+                    nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+                    copy_wide_into(&mut nid.szInfoTitle, "远程控制提醒");
+                    let info_msg = format!(
+                        "本机正在被「{}」远程控制（{}），可通过托盘右键菜单随时断开。",
+                        ctrl_name, mode_lbl
+                    );
+                    copy_wide_into(&mut nid.szInfo, &info_msg);
+                    nid.dwInfoFlags = NIIF_WARNING;
+                } else {
+                    nid.uFlags = NIF_ICON | NIF_TIP;
+                }
+            } else {
+                nid.hIcon = normal_icon;
+                copy_wide_into(&mut nid.szTip, &normal_tip);
+                // Empty NIF_INFO clears any previously displayed balloon notification
+                nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+            }
+
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
     }
 
     fn create_hicon_from_rgba(rgba: &[u8], width: u32, height: u32) -> HICON {
@@ -302,16 +370,12 @@ mod imp {
         }
     }
 
-    /// Applies Windows 11 native rounded corners without mutating winit's Win32 GWL_STYLE
-    /// (mutating GWL_STYLE to WS_POPUP behind winit's back causes minimized windows on Win10
-    /// to collapse into a floating classic Win95 titlebar bar).
     pub fn apply_windows_fluent_frame(hwnd_raw: isize) {
         if hwnd_raw == 0 {
             return;
         }
         unsafe {
             let hwnd = hwnd_raw as HWND;
-            // Windows 11 native rounded corners & shadow (silently ignored on Windows 10)
             let pref: u32 = DWMWCP_ROUND as u32;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -389,6 +453,20 @@ mod imp {
                     WM_RBUTTONUP => {
                         let hmenu = CreatePopupMenu();
                         if !hmenu.is_null() {
+                            if let Some(st) = GLOBAL_TRAY_STATE.get() {
+                                let incoming = st.incoming_status.lock().unwrap().clone();
+                                if let Some((ctrl_name, _)) = incoming {
+                                    let disc_txt =
+                                        to_wide_null(&format!("断开远控 ({})", ctrl_name));
+                                    let _ = AppendMenuW(
+                                        hmenu,
+                                        MF_STRING,
+                                        MENU_ID_DISCONNECT_INCOMING,
+                                        disc_txt.as_ptr(),
+                                    );
+                                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
+                                }
+                            }
                             let show_txt = to_wide_null("显示主界面");
                             let copy_txt = to_wide_null("复制识别码和验证码");
                             let exit_txt = to_wide_null("退出程序");
@@ -426,9 +504,8 @@ mod imp {
                 let cmd_id = wparam & 0xFFFF;
                 match cmd_id {
                     MENU_ID_SHOW => emit_tray_event(TrayEvent::ShowMainWindow),
+                    MENU_ID_DISCONNECT_INCOMING => emit_tray_event(TrayEvent::DisconnectIncoming),
                     MENU_ID_COPY_ID => {
-                        // Execute clipboard write directly on the tray thread so it works even
-                        // when the main GUI window is hidden in the system tray (SW_HIDE).
                         if let Some(st) = GLOBAL_TRAY_STATE.get() {
                             if let Ok(guard) = st.copy_text_provider.lock() {
                                 if let Some(provider) = guard.as_ref() {
@@ -442,8 +519,6 @@ mod imp {
                         emit_tray_event(TrayEvent::CopyDeviceId);
                     }
                     MENU_ID_EXIT => {
-                        // Remove tray icon immediately and trigger intentional exit so it works
-                        // reliably even when the main GUI window is hidden (SW_HIDE).
                         let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
                         emit_tray_event(TrayEvent::ExitApplication);
                         std::thread::spawn(|| {
@@ -473,21 +548,20 @@ mod imp {
             _ => {
                 let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
                 if tb_msg != 0 && msg == tb_msg {
-                    // Explorer.exe restarted: re-register tray icon automatically!
-                    let hicon = TRAY_HICON.load(Ordering::Relaxed) as HICON;
-                    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-                    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-                    nid.hWnd = hwnd;
-                    nid.uID = 1;
-                    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-                    nid.uCallbackMessage = WM_TRAY_ICON;
-                    nid.hIcon = hicon;
-                    if let Some(tip) = TRAY_TOOLTIP.get() {
-                        let tip_wide = to_wide_null(tip);
-                        let max_copy = nid.szTip.len().saturating_sub(1).min(tip_wide.len());
-                        nid.szTip[..max_copy].copy_from_slice(&tip_wide[..max_copy]);
+                    if let Some(st) = GLOBAL_TRAY_STATE.get() {
+                        let hicon = st.normal_hicon.load(Ordering::Relaxed) as HICON;
+                        let tip = st.normal_tooltip.lock().unwrap().clone();
+                        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                        nid.hWnd = hwnd;
+                        nid.uID = 1;
+                        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+                        nid.uCallbackMessage = WM_TRAY_ICON;
+                        nid.hIcon = hicon;
+                        copy_wide_into(&mut nid.szTip, &tip);
+                        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                        apply_tray_icon_state(hwnd, st, false);
                     }
-                    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
                     return 0;
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -510,16 +584,24 @@ mod imp {
                         exit_callback: Mutex::new(None),
                         main_hwnd: AtomicIsize::new(0),
                         tray_hwnd: AtomicIsize::new(0),
+                        normal_hicon: AtomicIsize::new(0),
+                        controlled_hicon: AtomicIsize::new(0),
+                        normal_tooltip: Mutex::new(tooltip.clone()),
+                        incoming_status: Mutex::new(None),
                         shutting_down: AtomicBool::new(false),
                     })
                 })
                 .clone();
+            if let Ok(mut t) = state.normal_tooltip.lock() {
+                *t = tooltip.clone();
+            }
 
             let state_bg = state.clone();
             std::thread::spawn(move || {
                 unsafe {
                     let hinst = GetModuleHandleW(std::ptr::null());
-                    let class_name = to_wide_null(&format!("RcTrayWindowClass_{}", std::process::id()));
+                    let class_name =
+                        to_wide_null(&format!("RcTrayWindowClass_{}", std::process::id()));
                     let wc = WNDCLASSW {
                         style: 0,
                         lpfnWndProc: Some(tray_wnd_proc),
@@ -560,8 +642,15 @@ mod imp {
 
                     let (rgba, w, h) = build_app_icon_rgba();
                     let hicon = create_hicon_from_rgba(&rgba, w, h);
-                    TRAY_HICON.store(hicon as isize, Ordering::Relaxed);
-                    let _ = TRAY_TOOLTIP.set(tooltip.clone());
+                    let (ctrl_rgba, cw, ch) = build_controlled_icon_rgba();
+                    let ctrl_hicon = create_hicon_from_rgba(&ctrl_rgba, cw, ch);
+                    state_bg
+                        .normal_hicon
+                        .store(hicon as isize, Ordering::Relaxed);
+                    state_bg
+                        .controlled_hicon
+                        .store(ctrl_hicon as isize, Ordering::Relaxed);
+
                     let tb_name = to_wide_null("TaskbarCreated");
                     WM_TASKBAR_CREATED
                         .store(RegisterWindowMessageW(tb_name.as_ptr()), Ordering::Relaxed);
@@ -573,10 +662,7 @@ mod imp {
                     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                     nid.uCallbackMessage = WM_TRAY_ICON;
                     nid.hIcon = hicon;
-
-                    let tip_wide = to_wide_null(&tooltip);
-                    let max_copy = nid.szTip.len().saturating_sub(1).min(tip_wide.len());
-                    nid.szTip[..max_copy].copy_from_slice(&tip_wide[..max_copy]);
+                    copy_wide_into(&mut nid.szTip, &tooltip);
 
                     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
@@ -596,6 +682,11 @@ mod imp {
                     if !hicon.is_null() {
                         let _ = DestroyIcon(hicon);
                     }
+                    if !ctrl_hicon.is_null() {
+                        let _ = DestroyIcon(ctrl_hicon);
+                    }
+                    state_bg.normal_hicon.store(0, Ordering::Relaxed);
+                    state_bg.controlled_hicon.store(0, Ordering::Relaxed);
                     state_bg.tray_hwnd.store(0, Ordering::Relaxed);
                 }
             });
@@ -635,6 +726,25 @@ mod imp {
 
         pub fn main_hwnd(&self) -> isize {
             self.state.main_hwnd.load(Ordering::Relaxed)
+        }
+
+        pub fn set_incoming_status(&self, incoming: Option<(&str, &str)>) {
+            let next = incoming.map(|(c, m)| (c.to_string(), m.to_string()));
+            let changed = {
+                let mut guard = self.state.incoming_status.lock().unwrap();
+                if *guard == next {
+                    false
+                } else {
+                    *guard = next.clone();
+                    true
+                }
+            };
+            if changed {
+                let tray_hwnd = self.state.tray_hwnd.load(Ordering::Relaxed);
+                if tray_hwnd != 0 {
+                    apply_tray_icon_state(tray_hwnd as HWND, &self.state, next.is_some());
+                }
+            }
         }
 
         pub fn poll_events(&self) -> Vec<TrayEvent> {
@@ -705,6 +815,7 @@ mod imp {
         pub fn main_hwnd(&self) -> isize {
             0
         }
+        pub fn set_incoming_status(&self, _incoming: Option<(&str, &str)>) {}
         pub fn poll_events(&self) -> Vec<TrayEvent> {
             Vec::new()
         }

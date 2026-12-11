@@ -59,6 +59,9 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn apply_key_action(&self, vk_code: u16, pressed: bool);
     fn apply_text_input(&self, text: &str);
     fn trigger_ctrl_alt_del(&self) -> Result<(), String>;
+    fn lock_screen(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct NoopFrameCapturer;

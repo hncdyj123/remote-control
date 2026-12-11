@@ -5,7 +5,6 @@ use egui::{
     Stroke, TextureHandle, TextureOptions, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -20,8 +19,7 @@ use rc_core::file_transfer::{
 use rc_core::net::{AccountDeviceItem, LinkMode, SharedAppState, UiCommand};
 use rc_core::protocol::{PeerMessage, RemoteFileEntry};
 use crate::desktop_win::{
-    desktop_work_area, egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba,
-    set_autostart_enabled,
+    egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba, set_autostart_enabled,
 };
 use crate::tray_win::{
     apply_windows_dark_mode, apply_windows_fluent_frame, find_current_thread_main_hwnd,
@@ -207,9 +205,6 @@ pub struct RemoteControlApp {
     viewer_fs_fill_screen: bool,
     viewer_mods: (bool, bool, bool),
     viewer_p2p_max_fps: u8,
-    incoming_bar_open: bool,
-    incoming_bar_collapsed: Arc<AtomicBool>,
-    incoming_bar_last_layout: Arc<Mutex<Option<(Vec2, Pos2)>>>,
     fm_window_open: bool,
     fm_local_path: String,
     fm_local_entries: Vec<RemoteFileEntry>,
@@ -246,7 +241,6 @@ impl RemoteControlApp {
             let repaint_ctx = cc.egui_ctx.clone();
             st.repaint_callback = Some(Arc::new(move || {
                 repaint_ctx.request_repaint();
-                repaint_ctx.request_repaint_of(ViewportId::from_hash_of("rc_incoming_floating_bar"));
                 repaint_ctx.request_repaint_of(ViewportId::from_hash_of("rc_file_manager_window"));
             }));
             if cfg!(windows) {
@@ -339,9 +333,6 @@ impl RemoteControlApp {
             viewer_fs_fill_screen: true,
             viewer_mods: (false, false, false),
             viewer_p2p_max_fps: 60,
-            incoming_bar_open: false,
-            incoming_bar_collapsed: Arc::new(AtomicBool::new(false)),
-            incoming_bar_last_layout: Arc::new(Mutex::new(None)),
             fm_window_open: false,
             fm_local_path: default_download_dir().to_string_lossy().to_string(),
             fm_local_entries: Vec::new(),
@@ -427,6 +418,9 @@ impl RemoteControlApp {
                         txt
                     };
                     let _ = crate::clipboard_win::write_clipboard_text(&clip_txt);
+                }
+                TrayEvent::DisconnectIncoming => {
+                    let _ = self.cmd_tx.send(UiCommand::DisconnectIncoming);
                 }
                 TrayEvent::ExitApplication => {
                     self.restore_from_tray(ctx);
@@ -558,6 +552,17 @@ impl eframe::App for RemoteControlApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let p = self.sync_theme_and_window(ctx);
         self.process_tray_events(ctx);
+        let incoming_tray_snap = {
+            let st = self.shared.lock().unwrap();
+            st.incoming
+                .as_ref()
+                .map(|i| (i.controller_name.clone(), i.link_mode.label().to_string()))
+        };
+        if let Some((ref ctrl_name, ref mode_lbl)) = incoming_tray_snap {
+            self.tray.set_incoming_status(Some((ctrl_name, mode_lbl)));
+        } else {
+            self.tray.set_incoming_status(None);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_real_close {
             let behavior = self.shared.lock().unwrap().config.close_behavior;
@@ -613,7 +618,6 @@ impl eframe::App for RemoteControlApp {
         self.render_floating_toast(ctx, p);
         self.render_perm_code_modal(ctx, p);
         self.render_add_device_modal(ctx, p);
-        self.render_incoming_floating_viewport(ctx, p);
         self.render_remote_viewer_viewport(ctx);
         self.render_file_manager_viewport(ctx, p);
     }
@@ -1145,14 +1149,14 @@ impl RemoteControlApp {
                         });
                     }
 
-                    // Subtle sidebar hint when controlled (full collapsible card is fixed at bottom-right of screen)
-                    if let Some((ctrl_name, _, _, _, _)) = incoming_info {
+                    // Sidebar status banner when controlled (with one-click disconnect)
+                    if let Some((ctrl_name, _, _, yielding, _)) = incoming_info {
                         ui.add_space(6.0);
                         Frame::none()
                             .fill(p.danger_bg)
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::new(1.0_f32, p.danger))
-                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                            .inner_margin(Margin::symmetric(8.0, 6.0))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1161,13 +1165,27 @@ impl RemoteControlApp {
                                     ui.painter().circle_filled(dr.center(), 3.2, p.danger);
                                     ui.label(
                                         RichText::new(format!(
-                                            "被控中：{}",
-                                            truncate_text(&ctrl_name, 8)
+                                            "被控：{}",
+                                            truncate_text(&ctrl_name, 7)
                                         ))
                                         .size(11.0)
+                                        .strong()
                                         .color(p.danger),
                                     );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if link_btn(ui, "断开", p.danger).clicked() {
+                                            let _ = self.cmd_tx.send(UiCommand::DisconnectIncoming);
+                                        }
+                                    });
                                 });
+                                if yielding {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new("本机键鼠优先保护中")
+                                            .size(10.5)
+                                            .color(p.warn),
+                                    );
+                                }
                             });
                     }
                 });
@@ -2587,6 +2605,7 @@ impl RemoteControlApp {
             mut auto_start,
             mut start_min,
             mut close_behavior,
+            mut lock_on_disc,
             mut local_prio,
             hold_ms,
             has_perm,
@@ -2597,6 +2616,7 @@ impl RemoteControlApp {
                 st.config.auto_start,
                 st.config.start_minimized_on_autostart,
                 st.config.close_behavior,
+                st.config.lock_screen_on_disconnect,
                 st.config.local_input_priority,
                 st.config.local_priority_hold_ms,
                 st.config.has_permanent_code(),
@@ -2694,7 +2714,25 @@ impl RemoteControlApp {
                 );
                 ui.add_space(8.0);
 
-                // 5. Local mouse/keyboard priority
+                // 5. Auto-lock screen when controlled session disconnects
+                setting_row(
+                    ui,
+                    "远控断开后自动锁屏",
+                    "主控端主动断开或连接意外中断时，自动锁定本机 Windows 屏幕",
+                    p,
+                    |ui| {
+                        if toggle_switch(ui, &mut lock_on_disc, p) {
+                            let mut st = self.shared.lock().unwrap();
+                            st.config.lock_screen_on_disconnect = lock_on_disc;
+                            let saved = st.config.clone();
+                            drop(st);
+                            self.save_current_config(&saved);
+                        }
+                    },
+                );
+                ui.add_space(8.0);
+
+                // 6. Local mouse/keyboard priority
                 setting_row(
                     ui,
                     "本机鼠标键盘优先",
@@ -3395,292 +3433,6 @@ impl RemoteControlApp {
                     });
                 });
             });
-    }
-
-    fn render_incoming_floating_viewport(&mut self, ctx: &Context, p: ThemePalette) {
-        let vp_id = ViewportId::from_hash_of("rc_incoming_floating_bar");
-        let is_active = self.shared.lock().unwrap().incoming.is_some();
-
-        if !is_active {
-            if self.incoming_bar_open {
-                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Visible(false));
-                ctx.send_viewport_cmd_to(vp_id, ViewportCommand::Close);
-                ctx.request_repaint_of(vp_id);
-                self.incoming_bar_open = false;
-            }
-            self.incoming_bar_collapsed.store(false, Ordering::Relaxed);
-            if let Ok(mut g) = self.incoming_bar_last_layout.lock() {
-                *g = None;
-            }
-            return;
-        }
-
-        self.incoming_bar_open = true;
-
-        let ppp = ctx.pixels_per_point().max(1.0);
-        let (_wa_left, _wa_top, wa_right, wa_bottom) = desktop_work_area();
-        let right_pt = (wa_right as f32) / ppp;
-        let bottom_pt = (wa_bottom as f32) / ppp;
-
-        let init_collapsed = self.incoming_bar_collapsed.load(Ordering::Relaxed);
-        let init_size = if init_collapsed {
-            Vec2::new(92.0, 34.0)
-        } else {
-            Vec2::new(268.0, 124.0)
-        };
-        let init_margin_right = if init_collapsed { 2.0 } else { 14.0 };
-        let init_pos = Pos2::new(
-            (right_pt - init_size.x - init_margin_right).max(0.0),
-            (bottom_pt - init_size.y - 16.0).max(0.0),
-        );
-
-        let builder = ViewportBuilder::default()
-            .with_title("RemoteControl - 被控状态")
-            .with_decorations(false)
-            .with_always_on_top()
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_close_button(false)
-            .with_minimize_button(false)
-            .with_maximize_button(false)
-            .with_inner_size(init_size)
-            .with_position(init_pos);
-
-        let shared = self.shared.clone();
-        let cmd_tx = self.cmd_tx.clone();
-        let collapsed_flag = self.incoming_bar_collapsed.clone();
-        let last_layout = self.incoming_bar_last_layout.clone();
-
-        // Use show_viewport_deferred so this overlay keeps checking `shared.incoming`
-        // and closes itself IMMEDIATELY on disconnect even if the main window is hidden in tray!
-        ctx.show_viewport_deferred(vp_id, builder, move |vctx, _class| {
-            let incoming_snap = {
-                let st = shared.lock().unwrap();
-                st.incoming.as_ref().map(|i| {
-                    (
-                        i.controller_name.clone(),
-                        i.link_mode.label(),
-                        i.auth_type_label.clone(),
-                        i.local_owner_yielding,
-                        i.started_at_instant.elapsed().as_secs(),
-                    )
-                })
-            };
-
-            let Some((ctrl_name, mode_lbl, auth_lbl, yielding, secs)) = incoming_snap else {
-                collapsed_flag.store(false, Ordering::Relaxed);
-                if let Ok(mut g) = last_layout.lock() {
-                    *g = None;
-                }
-                vctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                vctx.send_viewport_cmd(ViewportCommand::Close);
-                return;
-            };
-
-            vctx.request_repaint_after(Duration::from_millis(500));
-
-            let collapsed = collapsed_flag.load(Ordering::Relaxed);
-            let v_ppp = vctx.pixels_per_point().max(1.0);
-            let (_l, _t, wa_r, wa_b) = desktop_work_area();
-            let r_pt = (wa_r as f32) / v_ppp;
-            let b_pt = (wa_b as f32) / v_ppp;
-
-            let target_size = if collapsed {
-                Vec2::new(92.0, 34.0)
-            } else if yielding {
-                Vec2::new(268.0, 144.0)
-            } else {
-                Vec2::new(268.0, 124.0)
-            };
-            let margin_right = if collapsed { 2.0 } else { 14.0 };
-            let target_pos = Pos2::new(
-                (r_pt - target_size.x - margin_right).max(0.0),
-                (b_pt - target_size.y - 16.0).max(0.0),
-            );
-
-            let need_relayout = last_layout
-                .lock()
-                .ok()
-                .map(|g| *g != Some((target_size, target_pos)))
-                .unwrap_or(true);
-            if need_relayout {
-                vctx.send_viewport_cmd(ViewportCommand::InnerSize(target_size));
-                vctx.send_viewport_cmd(ViewportCommand::OuterPosition(target_pos));
-                if let Ok(mut g) = last_layout.lock() {
-                    *g = Some((target_size, target_pos));
-                }
-            }
-
-            let bg_fill = if p.is_dark {
-                Color32::from_rgb(38, 28, 30)
-            } else {
-                Color32::from_rgb(255, 245, 245)
-            };
-            let tab_bg = if p.is_dark {
-                Color32::from_rgb(56, 38, 42)
-            } else {
-                Color32::from_rgb(254, 226, 226)
-            };
-            let tab_hover_bg = if p.is_dark {
-                Color32::from_rgb(76, 48, 54)
-            } else {
-                Color32::from_rgb(254, 202, 202)
-            };
-            let dur_text = format!("{:02}:{:02}", secs / 60, secs % 60);
-            let mut toggle_collapse = false;
-
-            egui::CentralPanel::default()
-                .frame(
-                    Frame::none()
-                        .fill(bg_fill)
-                        .stroke(Stroke::new(1.2_f32, p.danger))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::ZERO),
-                )
-                .show(vctx, |ui| {
-                    let full_h = ui.available_height();
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-
-                        // Left-side arrow collapse/expand strip:
-                        // Expanded -> `>` (push/collapse to right edge); Collapsed -> `<` (pull/expand left)
-                        let (arrow_rect, arrow_resp) =
-                            ui.allocate_exact_size(Vec2::new(24.0, full_h), Sense::click());
-                        let arrow_fill = if arrow_resp.hovered() {
-                            tab_hover_bg
-                        } else {
-                            tab_bg
-                        };
-                        ui.painter().rect_filled(
-                            arrow_rect,
-                            Rounding {
-                                nw: 7.0,
-                                sw: 7.0,
-                                ne: 0.0,
-                                se: 0.0,
-                            },
-                            arrow_fill,
-                        );
-                        draw_chevron_arrow(
-                            ui.painter(),
-                            arrow_rect.center(),
-                            !collapsed,
-                            p.danger,
-                        );
-                        let arrow_resp = arrow_resp.on_hover_text(if collapsed {
-                            "点击展开被控状态"
-                        } else {
-                            "点击向右侧收缩"
-                        });
-                        if arrow_resp.clicked() {
-                            toggle_collapse = true;
-                        }
-
-                        // Subtle divider between left arrow strip and right content
-                        let (div_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(1.0, full_h), Sense::hover());
-                        ui.painter().line_segment(
-                            [div_rect.left_top(), div_rect.left_bottom()],
-                            Stroke::new(1.0_f32, p.danger.linear_multiply(0.35)),
-                        );
-
-                        if collapsed {
-                            let (pill_rect, pill_resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), full_h),
-                                Sense::click(),
-                            );
-                            ui.painter().circle_filled(
-                                Pos2::new(pill_rect.min.x + 12.0, pill_rect.center().y),
-                                3.6,
-                                p.danger,
-                            );
-                            ui.painter().text(
-                                Pos2::new(pill_rect.min.x + 21.0, pill_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                "被控中",
-                                FontId::proportional(12.0),
-                                p.danger,
-                            );
-                            if pill_resp.clicked() {
-                                toggle_collapse = true;
-                            }
-                        } else {
-                            Frame::none()
-                                .inner_margin(Margin::symmetric(10.0, 9.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 4.0;
-                                        ui.horizontal(|ui| {
-                                            let (dr, _) = ui.allocate_exact_size(
-                                                Vec2::splat(8.0),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().circle_filled(dr.center(), 3.8, p.danger);
-                                            ui.label(
-                                                RichText::new("本机正在被远程控制")
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(p.danger),
-                                            );
-                                        });
-
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "主控：{}",
-                                                truncate_text(&ctrl_name, 15)
-                                            ))
-                                            .size(12.0)
-                                            .color(p.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{mode_lbl} · {auth_lbl} · {dur_text}"
-                                            ))
-                                            .size(11.0)
-                                            .color(p.text_secondary),
-                                        );
-                                        if yielding {
-                                            ui.label(
-                                                RichText::new("本机键鼠优先保护中")
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(p.warn),
-                                            );
-                                        }
-                                        ui.add_space(4.0);
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("立即断开")
-                                                        .size(12.0)
-                                                        .color(Color32::WHITE),
-                                                )
-                                                .fill(p.danger)
-                                                .stroke(Stroke::NONE)
-                                                .rounding(Rounding::same(5.0))
-                                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            let _ = cmd_tx.send(UiCommand::DisconnectIncoming);
-                                            vctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                                            vctx.send_viewport_cmd(ViewportCommand::Close);
-                                        }
-                                    });
-                                });
-                        }
-                    });
-                });
-
-            if toggle_collapse {
-                collapsed_flag.store(!collapsed, Ordering::Relaxed);
-                if let Ok(mut g) = last_layout.lock() {
-                    *g = None;
-                }
-                vctx.request_repaint();
-            }
-        });
     }
 
     fn render_remote_viewer_viewport(&mut self, ctx: &Context) {
@@ -5868,29 +5620,6 @@ fn draw_padlock_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
         })
         .collect();
     painter.add(egui::Shape::line(shackle, s));
-}
-
-fn draw_chevron_arrow(painter: &egui::Painter, c: Pos2, pointing_right: bool, col: Color32) {
-    let st = Stroke::new(1.8_f32, col);
-    if pointing_right {
-        painter.line_segment(
-            [Pos2::new(c.x - 2.5, c.y - 4.5), Pos2::new(c.x + 2.5, c.y)],
-            st,
-        );
-        painter.line_segment(
-            [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x - 2.5, c.y + 4.5)],
-            st,
-        );
-    } else {
-        painter.line_segment(
-            [Pos2::new(c.x + 2.5, c.y - 4.5), Pos2::new(c.x - 2.5, c.y)],
-            st,
-        );
-        painter.line_segment(
-            [Pos2::new(c.x - 2.5, c.y), Pos2::new(c.x + 2.5, c.y + 4.5)],
-            st,
-        );
-    }
 }
 
 fn file_entry_icon_key(entry: &RemoteFileEntry) -> (String, bool, bool, String) {

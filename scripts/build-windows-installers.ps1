@@ -12,6 +12,24 @@ $DistWinDir = Join-Path $RootDir "dist\windows"
 $ClientExe = Join-Path $RootDir "target\release\rc-client.exe"
 $IconPath = Join-Path $InstallerDir "app.ico"
 
+# Inherit persisted Windows User environment variables when launched from a non-login shell
+foreach ($varName in @("RUSTUP_HOME", "CARGO_HOME", "INNO_SETUP_DIR", "WIX")) {
+    if (-not (Get-Item "Env:$varName" -ErrorAction SilentlyContinue)) {
+        $userVal = [Environment]::GetEnvironmentVariable($varName, "User")
+        if ($userVal) {
+            Set-Item "Env:$varName" -Value $userVal
+        }
+    }
+}
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if ($userPath) {
+    foreach ($entry in ($userPath -split ";")) {
+        if ($entry -and ($env:Path -notlike "*$entry*")) {
+            $env:Path = "$entry;$env:Path"
+        }
+    }
+}
+
 function Get-CargoPackageVersion {
     param([string]$CargoTomlPath)
     $content = Get-Content -Path $CargoTomlPath -Raw
@@ -46,9 +64,10 @@ function New-AppIconFile {
                 if ($dist -le 0.5) {
                     $alpha = [Math]::Max(0.0, [Math]::Min(1.0, 0.5 - $dist))
                     $t = [Math]::Max(0.0, [Math]::Min(1.0, $fy / 32.0))
-                    $red = [int](14.0 * (1.0 - $t))
-                    $green = [int](120.0 * (1.0 - $t) + 90.0 * $t)
-                    $blue = [int](213.0 * (1.0 - $t) + 168.0 * $t)
+                    # Desktop & Mobile Rose-Pink gradient: #E03B56 (224,59,86) -> #CA2E48 (202,46,72)
+                    $red = [int](224.0 * (1.0 - $t) + 202.0 * $t)
+                    $green = [int](59.0 * (1.0 - $t) + 46.0 * $t)
+                    $blue = [int](86.0 * (1.0 - $t) + 72.0 * $t)
 
                     $onMonitorOuter = ($fx -ge 7.0 -and $fx -le 25.0 -and $fy -ge 8.0 -and $fy -le 20.0)
                     $inMonitorInner = ($fx -ge 9.0 -and $fx -le 23.0 -and $fy -ge 10.0 -and $fy -le 18.0)
@@ -164,10 +183,8 @@ if (-not $SkipCargoBuild) {
 New-Item -ItemType Directory -Force -Path $DistWinDir | Out-Null
 New-Item -ItemType Directory -Force -Path $InstallerDir | Out-Null
 
-if (-not (Test-Path $IconPath)) {
-    Write-Host "==> Generating multi-resolution app.ico..." -ForegroundColor Cyan
-    New-AppIconFile -OutputPath $IconPath
-}
+Write-Host "==> Regenerating multi-resolution rose-pink app.ico..." -ForegroundColor Cyan
+New-AppIconFile -OutputPath $IconPath
 
 if ($Format -eq "all" -or $Format -eq "portable") {
     Write-Host "==> [2/4] Copying standalone portable executable..." -ForegroundColor Cyan

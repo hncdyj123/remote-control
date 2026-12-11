@@ -3,6 +3,7 @@ use directories::ProjectDirs;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -139,6 +140,8 @@ pub struct AppConfig {
     pub start_minimized_on_autostart: bool,
     pub local_input_priority: bool,
     pub local_priority_hold_ms: u64,
+    #[serde(default = "default_true")]
+    pub lock_screen_on_disconnect: bool,
     pub server_host: String,
     #[serde(default = "default_http_port")]
     pub http_port: u16,
@@ -150,6 +153,8 @@ pub struct AppConfig {
     pub auth_token: String,
     #[serde(default)]
     pub auth_token_expires_at: u64,
+    #[serde(default)]
+    pub account_device_ids: BTreeMap<String, String>,
     #[serde(default)]
     pub allow_same_owner_direct_connect: bool,
     pub p2p_timeout_ms: u64,
@@ -330,6 +335,103 @@ impl AppConfig {
             });
         }
     }
+
+    fn account_id_keys(server_host: &str, username: &str) -> (String, String) {
+        let user_norm = username.trim().to_ascii_lowercase();
+        let host_norm = server_host.trim().to_ascii_lowercase();
+        let scoped = if host_norm.is_empty() {
+            user_norm.clone()
+        } else {
+            format!("{host_norm}::{user_norm}")
+        };
+        (scoped, user_norm)
+    }
+
+    fn is_valid_device_id(id: &str) -> bool {
+        let norm = Self::normalize_device_id(id);
+        norm.len() == 9 && norm.chars().all(|c| c.is_ascii_digit())
+    }
+
+    /// Resolves the 9-digit `device_id` on this machine for `(server_host, username)`:
+    /// - Reuses the exact same `device_id` whenever the same account logs back in on this machine.
+    /// - Allocates and remembers an independent `device_id` when a different account logs in.
+    /// Returns `true` if `self.device_id` changed to a different value.
+    pub fn resolve_device_id_for_account(&mut self, server_host: &str, username: &str) -> bool {
+        let new_user = username.trim();
+        if new_user.is_empty() {
+            return false;
+        }
+        let old_id = Self::normalize_device_id(&self.device_id);
+
+        // Migrate/preserve any existing single-account device_id mapping
+        let prev_user = self.auth_username.trim();
+        if !prev_user.is_empty() && Self::is_valid_device_id(&old_id) {
+            let (prev_scoped, prev_bare) = Self::account_id_keys(&self.server_host, prev_user);
+            self.account_device_ids
+                .entry(prev_scoped)
+                .or_insert_with(|| old_id.clone());
+            self.account_device_ids
+                .entry(prev_bare)
+                .or_insert_with(|| old_id.clone());
+        }
+
+        let (new_scoped, new_bare) = Self::account_id_keys(server_host, new_user);
+
+        // 1. Existing mapping for (server_host, username) or username on this machine
+        let known_id = self
+            .account_device_ids
+            .get(&new_scoped)
+            .filter(|id| Self::is_valid_device_id(id))
+            .cloned()
+            .or_else(|| {
+                self.account_device_ids
+                    .get(&new_bare)
+                    .filter(|id| Self::is_valid_device_id(id))
+                    .cloned()
+            });
+
+        let resolved_id = if let Some(id) = known_id {
+            Self::normalize_device_id(&id)
+        } else if prev_user.is_empty()
+            && Self::is_valid_device_id(&old_id)
+            && !self.account_device_ids.values().any(|v| v == &old_id)
+        {
+            // First login on a fresh installation: bind initial local device_id to this account
+            old_id.clone()
+        } else {
+            // Different account on the same machine: generate a distinct 9-digit device_id
+            let mut candidate = Self::generate_device_id();
+            while candidate == old_id || self.account_device_ids.values().any(|v| v == &candidate) {
+                candidate = Self::generate_device_id();
+            }
+            candidate
+        };
+
+        self.account_device_ids
+            .insert(new_scoped, resolved_id.clone());
+        self.account_device_ids
+            .insert(new_bare, resolved_id.clone());
+        self.device_id = resolved_id.clone();
+        resolved_id != old_id
+    }
+
+    /// Forces a brand-new 9-digit `device_id` for `(server_host, username)` and updates the saved mapping
+    /// (used when the server rejects a device_id due to an external ownership conflict).
+    pub fn rotate_device_id_for_account(&mut self, server_host: &str, username: &str) -> String {
+        let old_id = Self::normalize_device_id(&self.device_id);
+        let mut candidate = Self::generate_device_id();
+        while candidate == old_id || self.account_device_ids.values().any(|v| v == &candidate) {
+            candidate = Self::generate_device_id();
+        }
+        let user_trim = username.trim();
+        if !user_trim.is_empty() {
+            let (scoped, bare) = Self::account_id_keys(server_host, user_trim);
+            self.account_device_ids.insert(scoped, candidate.clone());
+            self.account_device_ids.insert(bare, candidate.clone());
+        }
+        self.device_id = candidate.clone();
+        candidate
+    }
 }
 
 impl Default for AppConfig {
@@ -350,6 +452,7 @@ impl Default for AppConfig {
             start_minimized_on_autostart: true,
             local_input_priority: true,
             local_priority_hold_ms: 1500,
+            lock_screen_on_disconnect: true,
             server_host: "127.0.0.1".to_string(),
             http_port: 21115,
             signal_port: 21116,
@@ -357,6 +460,7 @@ impl Default for AppConfig {
             auth_username: String::new(),
             auth_token: String::new(),
             auth_token_expires_at: 0,
+            account_device_ids: BTreeMap::new(),
             allow_same_owner_direct_connect: false,
             p2p_timeout_ms: 2800,
             force_relay: false,
@@ -456,3 +560,40 @@ impl StorageManager {
         let _ = fs::write(self.history_path(), "[]");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_account_device_id_reuses_same_account_and_isolates_others() {
+        let mut cfg = AppConfig::default();
+        cfg.device_id = "111222333".to_string();
+
+        // 1. First account on fresh machine keeps initial device_id
+        assert!(!cfg.resolve_device_id_for_account("10.0.0.1", "alice"));
+        cfg.auth_username = "alice".to_string();
+        assert_eq!(cfg.device_id, "111222333");
+
+        // 2. Re-login same account keeps exact same device_id
+        assert!(!cfg.resolve_device_id_for_account("10.0.0.1", "Alice"));
+        assert_eq!(cfg.device_id, "111222333");
+
+        // 3. Switch to another account on the same machine -> generates a new distinct ID
+        assert!(cfg.resolve_device_id_for_account("10.0.0.1", "bob"));
+        cfg.auth_username = "bob".to_string();
+        let bob_id = cfg.device_id.clone();
+        assert_ne!(bob_id, "111222333");
+        assert_eq!(bob_id.len(), 9);
+
+        // 4. Switch back to Alice -> restores Alice's original ID
+        assert!(cfg.resolve_device_id_for_account("10.0.0.1", "alice"));
+        cfg.auth_username = "alice".to_string();
+        assert_eq!(cfg.device_id, "111222333");
+
+        // 5. Switch back to Bob -> restores Bob's ID
+        assert!(cfg.resolve_device_id_for_account("10.0.0.1", "bob"));
+        assert_eq!(cfg.device_id, bob_id);
+    }
+}
+

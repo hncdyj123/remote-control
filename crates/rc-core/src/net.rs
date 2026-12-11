@@ -760,6 +760,17 @@ async fn perform_account_login(
     {
         Ok(data) => {
             let mut st = shared.lock().unwrap();
+            let prev_user = st.config.auth_username.trim().to_string();
+            let new_user = data.username.trim().to_string();
+            let switched_user =
+                !prev_user.is_empty() && !prev_user.eq_ignore_ascii_case(&new_user);
+            let id_changed = st
+                .config
+                .resolve_device_id_for_account(&server_host, &data.username);
+            if switched_user || id_changed {
+                st.account_devices.clear();
+                st.online_peers.clear();
+            }
             st.config.server_host = server_host;
             st.config.http_port = http_port;
             st.config.signal_port = if data.signal_port > 0 {
@@ -776,7 +787,15 @@ async fn perform_account_login(
             st.auth_loading = false;
             st.auth_error = None;
             let _ = storage.save_config(&st.config);
-            st.push_toast(format!("登录成功，欢迎 {}", data.username));
+            if switched_user {
+                let formatted_id = AppConfig::format_device_id(&st.config.device_id);
+                st.push_toast(format!(
+                    "已切换账号为 {}，本机识别码 {}",
+                    data.username, formatted_id
+                ));
+            } else {
+                st.push_toast(format!("登录成功，欢迎 {}", data.username));
+            }
             true
         }
         Err(err) => {
@@ -896,6 +915,11 @@ async fn run_engine_loop(
                                 UiCommand::ReconnectSignal => break,
                                 UiCommand::AccountLogout => {
                                     let mut st = shared.lock().unwrap();
+                                    st.auth_loading = false;
+                                    st.auth_error = None;
+                                    st.connecting_hint = None;
+                                    st.account_devices.clear();
+                                    st.online_peers.clear();
                                     st.config.auth_token.clear();
                                     st.config.auth_token_expires_at = 0;
                                     let _ = storage.save_config(&st.config);
@@ -1031,7 +1055,11 @@ async fn run_engine_loop(
                             st.viewer = None;
                             st.incoming = None;
                             st.signal_connected = false;
+                            st.auth_loading = false;
+                            st.auth_error = None;
+                            st.connecting_hint = None;
                             st.account_devices.clear();
+                            st.online_peers.clear();
                             st.config.auth_token.clear();
                             st.config.auth_token_expires_at = 0;
                             let _ = storage.save_config(&st.config);
@@ -1557,6 +1585,24 @@ async fn run_engine_loop(
                         SignalMessage::Error { message } => {
                             if let Some(reason) = message.strip_prefix("AUTH_FAILED:") {
                                 let reason_trim = reason.trim().to_string();
+                                if reason_trim.contains("已归属用户")
+                                    || reason_trim.contains("已绑定其他账号")
+                                    || reason_trim.contains("禁止跨账号抢注")
+                                {
+                                    let mut st = shared.lock().unwrap();
+                                    let host_copy = st.config.server_host.clone();
+                                    let user_copy = st.config.auth_username.clone();
+                                    let new_id = st
+                                        .config
+                                        .rotate_device_id_for_account(&host_copy, &user_copy);
+                                    let _ = storage.save_config(&st.config);
+                                    st.push_toast(format!(
+                                        "检测到原设备识别码已归属其他账号，已分配新识别码 {} 并重新注册",
+                                        AppConfig::format_device_id(&new_id)
+                                    ));
+                                    reconnect_requested = true;
+                                    break;
+                                }
                                 let mut st = shared.lock().unwrap();
                                 st.connecting_hint = None;
                                 st.signal_connected = false;
@@ -3080,8 +3126,10 @@ fn spawn_controlled_session(
 
         let mut transport_label = "未建连".to_string();
         let mut end_note = "远控会话结束".to_string();
+        let mut session_was_established = false;
 
         if let Some(transport) = established {
+            session_was_established = true;
             let link_mode = match &transport {
                 EstablishedTransport::P2p { peer_addr, .. } => {
                     transport_label = "P2P 直连".to_string();
@@ -3116,7 +3164,7 @@ fn spawn_controlled_session(
         udp_mux.routes.write().await.remove(&tag);
 
         // Requirement 1: One-time code MUST rotate after a ONE_TIME session ends!
-        let rotated_notice = {
+        let (rotated_notice, should_lock_screen) = {
             let mut st = shared.lock().unwrap();
             let mut rotated = false;
             if pc.auth_type_code == "ONE_TIME" {
@@ -3124,9 +3172,10 @@ fn spawn_controlled_session(
                 let _ = storage.save_config(&st.config);
                 rotated = true;
             }
+            let lock_enabled = session_was_established && st.config.lock_screen_on_disconnect;
             st.incoming = None;
             st.request_repaint();
-            rotated
+            (rotated, lock_enabled)
         };
 
         let ended_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -3154,6 +3203,14 @@ fn spawn_controlled_session(
                 st.push_toast("远控已结束，本机单次验证码已自动更新");
             } else {
                 st.request_repaint();
+            }
+        }
+
+        if should_lock_screen {
+            if let Err(err) = host.lock_screen() {
+                warn!("Auto lock_screen on controlled disconnect failed: {err}");
+            } else {
+                info!("Workstation locked automatically after controlled session ended");
             }
         }
     });
@@ -3396,6 +3453,7 @@ async fn run_controlled_host_loop(
                 }
             });
 
+            let mut last_recv = Instant::now();
             let exit_reason = loop {
                 tokio::select! {
                     _ = stop_rx.changed() => break "被控端结束会话".to_string(),
@@ -3432,6 +3490,9 @@ async fn run_controlled_host_loop(
                         }
                     }
                     _ = frame_timer.tick() => {
+                        if last_recv.elapsed() > Duration::from_secs(20) {
+                            break "主控端心跳超时".to_string();
+                        }
                         let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
                         if in_flight >= RELAY_MAX_IN_FLIGHT_FRAMES
                             && last_frame_sent_at.elapsed() < Duration::from_millis(1200)
@@ -3475,6 +3536,7 @@ async fn run_controlled_host_loop(
                         let Some(enc_full) = frame_opt else {
                             break "主控端已断开中继".to_string();
                         };
+                        last_recv = Instant::now();
                         match process_controlled_command(
                             &enc_full,
                             &cipher,

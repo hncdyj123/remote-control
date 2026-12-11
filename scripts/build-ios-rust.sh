@@ -28,10 +28,11 @@ if [ ! -f "$STATIC_LIB" ]; then
   exit 1
 fi
 
-nm -gU "$STATIC_LIB" | grep -q "rc_mobile_init" || {
+EXPORTED_SYMS="$(nm -gU "$STATIC_LIB" | grep "rc_mobile_" || true)"
+if ! printf '%s\n' "$EXPORTED_SYMS" | grep -q "rc_mobile_init"; then
   echo "ERROR: rc_mobile_init symbol missing from $STATIC_LIB" >&2
   exit 1
-}
+fi
 
 echo "==> [3/3] Copying librc_mobile_ffi.a and header into $IOS_RUNNER_DIR..."
 mkdir -p "$IOS_RUNNER_DIR"

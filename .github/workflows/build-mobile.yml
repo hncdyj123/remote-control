@@ -232,11 +232,12 @@ jobs:
         run: |
           RUNNER_BIN="client-mobile/build/ios/iphoneos/Runner.app/Runner"
           echo "==> Checking exported rc_mobile_* symbols in $RUNNER_BIN"
-          nm -gU "$RUNNER_BIN" | grep "rc_mobile_"
-          nm -gU "$RUNNER_BIN" | grep -q "rc_mobile_init" || {
+          EXPORTED_SYMS="$(nm -gU "$RUNNER_BIN" | grep "rc_mobile_" || true)"
+          printf '%s\n' "$EXPORTED_SYMS"
+          if ! printf '%s\n' "$EXPORTED_SYMS" | grep -q "rc_mobile_init"; then
             echo "ERROR: rc_mobile_init symbol missing from Runner binary!" >&2
             exit 1
-          }
+          fi
 
       - name: Package Payload/Runner.app into RemoteControl-unsigned.ipa
         run: |

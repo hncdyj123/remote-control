@@ -30,13 +30,14 @@
 
 ### 3. 桌面端深度体验（Windows 10 / 11）
 - **锁屏 / UAC / `Ctrl+Alt+Del` 支持**：安装包自动注册 `RemoteControlService`（LocalSystem），支持在锁屏界面、管理员权限窗口和 UAC 提示框下正常采集画面与注入键鼠。
-- **被控端本地键鼠优先**：基于 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 与注入标记精准区分本地物理键鼠与远控输入；本机用户操作时自动进入保护窗口（默认 `1.5s`）并提示主控端。
-- **双栏可靠文件传输与剪贴板同步**：支持本地/远端文件浏览、断点续传、SHA-256 校验，以及跨机文本与小文件剪贴板双向同步。
+- **DXGI 桌面复制 + 多显示器 + 远程音频**：优先使用 Windows DXGI Desktop Duplication 高性能抓屏（支持多显示器独立/合并视图切换与 GDI 自动回退），并支持被控端系统音频（WASAPI Loopback + IMA-ADPCM 4:1 压缩）实时回传。
+- **全屏系统组合键透传与本地键鼠优先**：全屏模式下支持将 `Win+`、`Alt+Tab`、`Win+L` 透传至远端（顶部悬浮栏可一键切换「远端 / 本机」）；同时基于低级钩子精准区分本地物理输入，本机用户操作时自动进入保护窗口（默认 `1.5s`）。
+- **双栏可靠文件传输、剪贴板与弱网重连**：支持本地/远端文件浏览、断点续传、SHA-256 校验、跨机剪贴板同步，以及弱网断线自动指数退避重连（保留远控界面与最后画面）。
 - **自适应画质与脏矩形分块传输**：支持 `720P / 1080P / 2K / 4K / 8K` 画质预设、P2P 高帧率调节、开机静默自启、系统托盘与双向控制历史审计。
 
 ### 4. 移动端专属交互（Android & iOS，手机控电脑）
-- **触控板模式 / 直触模式一键切换**：默认提供虚拟指针与平滑相对移动，支持单击、双击、长按/双指轻点右键、双指上下滑滚轮、双指捏合缩放平移以及一键左键拖拽锁。
-- **悬浮快捷键栏与输入法直传**：内置 `Ctrl` / `Alt` / `Shift` / `Win` 粘滞修饰键、方向键、常用 PC 组合键（`Ctrl+C/V/X/Z/A`、`Win+D`、`Alt+Tab`、`Alt+F4`、`F5`、`Ctrl+Alt+Del`）、系统输入法中文/英文直传以及文本剪贴板双向同步。
+- **触控板模式 / 直触模式一键切换**：默认提供虚拟指针与平滑相对移动，支持单击、双击、长按/双指轻点右键、焦点双指捏合缩放与平移、一键左键拖拽锁，以及右下角可拖拽悬浮飞梭滚轮（顺时针下滚、逆时针上滚、中心中键）。
+- **实时键盘直输、快捷键栏与文件/音频支持**：点击「输入」直接呼出系统输入法实时键入中英文；内置 `Ctrl` / `Alt` / `Shift` / `Win` 粘滞修饰键与常用 PC 组合键、剪贴板双向同步、手机↔电脑双向文件传输、多显示器切换与 Android 远程音频播放。
 
 ---
 
@@ -60,9 +61,10 @@ remote-control/
 ├── README.md                     # 项目总览、架构、构建与部署文档
 ├── LICENSE                       # MIT 开源许可
 ├── .github/workflows/
-│   └── build-mobile.yml          # GitHub Actions 双端打包（Android APK + iOS 无签名 IPA）
+│   ├── release.yml               # GitHub Actions 全平台发版（Windows / Linux / Android / iOS）
+│   └── build-mobile.yml          # GitHub Actions 移动端单独打包（Android APK + iOS 无签名 IPA）
 ├── crates/
-│   ├── rc-core/                  # 跨平台核心库（协议、E2EE、P2P/中继引擎、文件传输、平台抽象）
+│   ├── rc-core/                  # 跨平台核心库（协议、E2EE、P2P/中继引擎、文件传输、音频编解码）
 │   └── rc-mobile-ffi/            # 移动端 C-ABI FFI 桥接库（Android .so / iOS .a）
 ├── client-rust/                  # Windows 桌面客户端（控制端 + 被控端二合一 + 安装包脚本）
 ├── client-mobile/                # Flutter 移动端客户端（Android & iOS，手机控电脑）
@@ -72,7 +74,7 @@ remote-control/
 │   ├── rc-common/                # 公共封装、常量、枚举、DTO/VO/Param 与签名工具
 │   ├── rc-service/               # 账号与设备持久化、设备注册表、中继会话服务
 │   └── rc-web/                   # Netty 信令/UDP/中继网关、HTTP API 与内置 Web 后台
-├── scripts/                      # Windows / Android / iOS / Linux 一键构建与演示脚本
+├── scripts/                      # Windows (.bat / .ps1) 与 macOS/Linux (.sh) 一键构建与演示脚本
 └── dist/                         # 构建输出目录（二进制与安装包已被 .gitignore 忽略）
 ```
 
@@ -91,64 +93,184 @@ Java 版与 Rust 版服务端实现完全一致的协议，客户端可无缝切
 
 ---
 
+## 环境要求（本地编译时才需要）
+
+> **提示**：如果你只通过 **GitHub Actions 云端打包**，本机**无需安装**任何编译环境，直接看下方「方式 A：GitHub Actions 一键全平台打包」即可。
+
+| 目标产物 | 本地构建前置环境 |
+| :--- | :--- |
+| Windows 桌面端 (`rc-client.exe`) | Rust 工具链（MSVC） |
+| Windows `.exe` / `.msi` 安装包 | 额外安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 与 [WiX Toolset v3](https://wixtoolset.org/) |
+| Rust 服务端 (`server-rust`) | Rust 工具链（Windows 交叉编译 Linux 静态版需 `rustup target add x86_64-unknown-linux-musl` + `zigbuild`/musl 链接器） |
+| Java 服务端 (`server-java`) | JDK 21 + Maven 3.9+ |
+| Android APK (`client-mobile`) | Flutter SDK + JDK 21 + Android SDK/NDK + `cargo install cargo-ndk` |
+| iOS 无签名 IPA (`client-mobile`) | macOS + Xcode + Flutter SDK + `rustup target add aarch64-apple-ios`（Windows 用户直接用 GitHub Actions） |
+
+---
+
+## 一键脚本一览（`scripts/`）
+
+Windows 下所有 PowerShell 脚本均提供同名 **`.bat` 快捷启动器**：支持**直接在资源管理器中双击运行**，或在**任意目录**的 CMD / PowerShell 中直接调用（无需手动设置 PowerShell 执行策略，且支持透传参数）。
+
+| Windows 快捷脚本（推荐直接双击或调用） | 对应 PowerShell / Shell 脚本 | 可选参数示例 | 输出产物路径 |
+| :--- | :--- | :--- | :--- |
+| `scripts\build-windows-installers.bat` | `scripts\build-windows-installers.ps1` | `-Format all\|exe\|msi\|portable`、`-SkipCargoBuild` | `dist\windows\` |
+| `scripts\build-android-apk.bat` | `scripts\build-android-apk.ps1` | `-Abi arm64-v8a\|all`、`-SkipRustBuild`、`-DebugApk` | `dist\mobile\` |
+| `scripts\build-linux-servers.bat` | `scripts\build-linux-servers.ps1` | 无 | `dist\linux\` |
+| `scripts\run-local-demo.bat` | `scripts\run-local-demo.ps1` | `-ServerType rust\|java` | 启动本地服务端 + 双客户端 |
+| *(macOS 专用)* | `scripts/build-ios-rust.sh` | 无 | `client-mobile/ios/Runner/librc_mobile_ffi.a` |
+
+---
+
 ## 快速构建与部署
 
-### 1. 构建 Windows 桌面客户端（Windows 10/11）
+> 下方所有命令均已明确标注**执行目录**，请按提示先 `cd` 到对应目录再执行。
 
-**仅编译单文件便携版：**
+### 方式 A：GitHub Actions 云端一键全平台打包（推荐，本机零环境依赖）
 
-```powershell
-cargo build --release -p rc-client
-# 输出: target\release\rc-client.exe
-```
+1. **全平台发版（Windows + Linux 服务端 + Android APK + iOS 无签名 IPA）**：
+   - 在 GitHub 仓库打开 `Actions -> Release All Platforms -> Run workflow` 手动触发；
+   - 或在**项目根目录 `remote-control/`** 推送 `v*` 标签自动触发并生成 GitHub Release：
+     ```bash
+     # 执行目录: 项目根目录 remote-control/
+     git tag -a v1.0.1 -m "Release v1.0.1"
+     git push origin v1.0.1
+     ```
+2. **仅打包移动端（Android APK + iOS 无签名 IPA）**：
+   - 在 GitHub 仓库打开 `Actions -> Build Mobile Apps (Android APK & iOS Unsigned IPA) -> Run workflow` 手动触发。
+   - 构建完成后在页面底部下载 `RemoteControl-Android-APK` 与 `RemoteControl-iOS-Unsigned-IPA`（iOS 免付费账号安装教程见 [`client-mobile/README.md`](./client-mobile/README.md)）。
 
-**一键打包 `.exe` 安装包 + `.msi` 安装包 + 便携版：**
+---
 
-> 首次打包需安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install --id JRSoftware.InnoSetup --exact`）与 [WiX Toolset v3](https://wixtoolset.org/)（`winget install --id WiXToolset.WiXToolset --exact`）。如安装于自定义目录，可通过环境变量 `INNO_SETUP_DIR` / `WIX` 指定路径。
+### 方式 B：Windows 本地构建与运行
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-installers.ps1
-# 可按需指定格式: -Format exe | msi | portable | all
-```
+#### 1. 构建 Windows 桌面客户端（Windows 10 / 11）
 
-产物位于 `dist/windows/`：`RemoteControl-Setup-<ver>-x64.exe`、`RemoteControl-<ver>-x64.msi`、`rc-client-<ver>-x64-portable.exe`。
-
-### 2. 构建移动端（Android APK & iOS 无签名 IPA）
-
-详见 [`client-mobile/README.md`](./client-mobile/README.md)。无需付费开发者账号即可打包自用：
-
-- **Android 本地构建（Windows）**：安装 Flutter SDK、Android SDK/NDK 与 `cargo install cargo-ndk` 后运行：
+- **仅编译单文件便携版**（执行目录：**项目根目录 `remote-control/`**）：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\build-android-apk.ps1
-  # 输出: dist\mobile\RemoteControl-app-arm64-v8a-release.apk
+  cd D:\path\to\remote-control
+  cargo build --release -p rc-client
+  # 输出: target\release\rc-client.exe
   ```
-- **Android & iOS 云端构建（GitHub Actions）**：在仓库 `Actions -> Build Mobile Apps (Android APK & iOS Unsigned IPA) -> Run workflow` 手动触发，或推送 `v*` 标签自动触发，即可分别下载 `RemoteControl-Android-APK` 与 `RemoteControl-iOS-Unsigned-IPA`（iOS 可用 Sideloadly / SideStore 搭配免费 Apple ID 自签安装，或旧系统通过 TrollStore 免签安装）。
+- **直接运行桌面客户端调试**（执行目录：**项目根目录 `remote-control/`**）：
+  ```powershell
+  cd D:\path\to\remote-control
+  cargo run --release -p rc-client
+  ```
+- **一键打包 `.exe` 安装包 + `.msi` 安装包 + 便携版**：
+  > 首次打包需安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install --id JRSoftware.InnoSetup --exact`）与 [WiX Toolset v3](https://wixtoolset.org/)（`winget install --id WiXToolset.WiXToolset --exact`）。如安装于自定义目录，可通过环境变量 `INNO_SETUP_DIR` / `WIX` 指定路径。
 
-### 3. 构建并部署 Linux 服务端
+  - **双击运行**：直接双击 `scripts\build-windows-installers.bat`（默认打包 `all`）。
+  - **命令行运行**（执行目录：**项目根目录 `remote-control/`**，也支持在任意目录用完整路径调用）：
+    ```bat
+    cd /d D:\path\to\remote-control
+    scripts\build-windows-installers.bat
+    REM 可按需只打某一种格式:
+    scripts\build-windows-installers.bat -Format exe
+    scripts\build-windows-installers.bat -Format msi
+    scripts\build-windows-installers.bat -Format portable
+    ```
+  - 产物位于 `dist\windows\`：`RemoteControl-Setup-<ver>-x64.exe`、`RemoteControl-<ver>-x64.msi`、`rc-client-<ver>-x64-portable.exe`。
 
-**在 Windows 上一键打包 Linux 服务端发行包（Rust 静态版 + Java 版）：**
+#### 2. 本地构建 Android APK（Windows）
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build-linux-servers.ps1
-```
+详见 [`client-mobile/README.md`](./client-mobile/README.md)（无需付费开发者账号，首次运行会自动生成本地自签名密钥）。
 
-**在 Linux 服务器部署 Rust 版（推荐，零依赖单文件）：**
+- **双击运行**：直接双击 `scripts\build-android-apk.bat`（默认打包 `arm64-v8a`）。
+- **命令行运行**（执行目录：**项目根目录 `remote-control/`**）：
+  ```bat
+  cd /d D:\path\to\remote-control
+  scripts\build-android-apk.bat
+  REM 同时打包 64 位 + 32 位:
+  scripts\build-android-apk.bat -Abi all
+  REM 仅重新打 Flutter 层（跳过 Rust NDK 编译）:
+  scripts\build-android-apk.bat -SkipRustBuild
+  ```
+- 产物位于 `dist\mobile\RemoteControl-app-arm64-v8a-release.apk`。
+
+#### 3. 本地构建 Linux 服务端发行包（Windows）
+
+- **双击运行**：直接双击 `scripts\build-linux-servers.bat`。
+- **命令行运行**（执行目录：**项目根目录 `remote-control/`**）：
+  ```bat
+  cd /d D:\path\to\remote-control
+  scripts\build-linux-servers.bat
+  ```
+- 产物位于 `dist\linux\`：`rc-server-rust-linux-amd64.tar.gz` 与 `rc-server-java-linux.tar.gz`。
+
+#### 4. 本地单独启动服务端（Windows / macOS / Linux 开发调试）
+
+- **启动 Rust 服务端**（执行目录：**`server-rust/`**，注意它不在根目录 Cargo workspace 内）：
+  ```powershell
+  cd D:\path\to\remote-control\server-rust
+  cargo run --release
+  ```
+- **启动 Java 服务端**（执行目录：**`server-java/`**）：
+  ```powershell
+  cd D:\path\to\remote-control\server-java
+  mvn -B package
+  java -jar rc-web\target\rc-web-1.0.0.jar
+  ```
+
+#### 5. 本地双客户端一键联调（Windows）
+
+自动启动本地服务端，并同时打开两个隔离数据目录的桌面客户端实例（连接到 `127.0.0.1`）：
+
+- **双击运行**：直接双击 `scripts\run-local-demo.bat`（默认使用 Rust 服务端）。
+- **命令行运行**（执行目录：**项目根目录 `remote-control/`**）：
+  ```bat
+  cd /d D:\path\to\remote-control
+  scripts\run-local-demo.bat
+  REM 若需改用 Java 服务端（需先在 server-java/ 执行过 mvn -B package）:
+  scripts\run-local-demo.bat -ServerType java
+  ```
+
+---
+
+### 方式 C：在 Linux 服务器部署服务端
+
+从 GitHub Releases 或本地 `dist/linux/` 获取对应 `.tar.gz` 上传到 Linux 服务器后执行：
+
+#### 1. 部署 Rust 版（推荐，零依赖单文件）
 
 ```bash
+# 执行目录: 你上传压缩包的目录（例如 /opt）
 tar -xzf rc-server-rust-linux-amd64.tar.gz
+
+# 进入解压后的服务端目录执行启动
 cd rc-server-rust-linux-amd64
 chmod +x rc-server-rust start.sh stop.sh
 ./start.sh
-# 首次启动会在 logs/rc-server-rust.log 打印自动生成的 admin 初始密码
+
+# 查看日志与首次自动生成的 admin 初始密码
+cat logs/rc-server-rust.log
+
+# 停止服务
+./stop.sh
 ```
 
-**在 Linux 服务器部署 Java 版（需 JRE 21+）：**
+> **注册为 systemd 开机自启（可选）**：将目录放到 `/opt/rc-server-rust`，编辑 `rc-server-rust.service` 修改 `RC_RELAY_SECRET` 后执行：
+> ```bash
+> sudo cp /opt/rc-server-rust/rc-server-rust.service /etc/systemd/system/
+> sudo systemctl daemon-reload && sudo systemctl enable --now rc-server-rust
+> ```
+
+#### 2. 部署 Java 版（需 JRE 21+）
 
 ```bash
+# 执行目录: 你上传压缩包的目录（例如 /opt）
 tar -xzf rc-server-java-linux.tar.gz
+
+# 进入解压后的服务端目录执行启动
 cd rc-server-java-linux
 chmod +x start.sh stop.sh
 ./start.sh
+
+# 查看日志与首次自动生成的 admin 初始密码
+cat logs/stdout.log
+
+# 停止服务
+./stop.sh
 ```
 
 #### 服务端环境变量配置
@@ -169,7 +291,9 @@ chmod +x start.sh stop.sh
 > 2. 公网部署强烈建议在 `21115` 前挂 Nginx / Caddy 反向代理启用 **HTTPS**，并及时修改首次自动生成的 `admin` 密码。
 > 3. 切勿将包含运行期密码和密钥的 `data/store.json` 暴露或提交至公共仓库。
 
-### 4. Web 管理后台与 HTTP 接口
+---
+
+## Web 管理后台与 HTTP 接口
 
 启动服务端后，在浏览器打开 `http://<server-ip>:21115/admin` 即可登录管理后台，进行用户管理、设备绑定/备注/禁用与强制下线。常用接口如下（除登录外均需请求头 `Authorization: Bearer <accessToken>`）：
 
@@ -187,30 +311,34 @@ chmod +x start.sh stop.sh
 | `GET` / `PUT` / `DELETE` | `/api/admin/devices` | 管理员 | 全量设备审计、归属调整与启停 |
 | `POST` | `/api/server/kick` | 管理员 | 按 9 位识别码强制踢下线 |
 
-### 5. 本地双客户端快速联调（Windows）
-
-```powershell
-# 启动本地服务端并同时打开两个隔离数据目录的桌面客户端实例
-powershell -ExecutionPolicy Bypass -File .\scripts\run-local-demo.ps1 -ServerType rust
-```
-
 ---
 
-## 本地测试与开发规范
+## 本地测试与代码检查
 
-- **Rust Workspace 单元测试**：
+> 请务必切换到对应的子目录执行各自模块的校验命令：
+
+- **Rust Workspace（`rc-core` / `rc-mobile-ffi` / `client-rust`）** — 执行目录：**项目根目录 `remote-control/`**：
   ```powershell
+  cd D:\path\to\remote-control
+  cargo check --workspace --all-targets
   cargo test --workspace
   ```
-- **Flutter 移动端分析与单测**：
+- **Rust 服务端（`server-rust`，独立包）** — 执行目录：**`remote-control/server-rust/`**：
   ```powershell
-  cd client-mobile
-  dart analyze
+  cd D:\path\to\remote-control\server-rust
+  cargo check --all-targets
+  cargo test
+  ```
+- **Flutter 移动端（`client-mobile`）** — 执行目录：**`remote-control/client-mobile/`**：
+  ```powershell
+  cd D:\path\to\remote-control\client-mobile
+  flutter pub get
+  flutter analyze --no-fatal-infos
   flutter test
   ```
-- **Java 服务端构建与静态检查**：
+- **Java 服务端（`server-java`，含 PMD 7 静态检查）** — 执行目录：**`remote-control/server-java/`**：
   ```bash
-  cd server-java
+  cd /path/to/remote-control/server-java
   mvn -B package verify
   ```
 

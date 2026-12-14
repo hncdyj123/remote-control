@@ -50,9 +50,12 @@ Android 的 `applicationId`（`com.rc.mobile`）仅在本地 `build.gradle.kts` 
 
 前置环境：JDK 21、Rust 工具链 + `cargo install cargo-ndk`、Flutter SDK、Android SDK（含 Platform 36 / Build-Tools 36 / NDK）。
 
-```powershell
-# 默认仅编译主流 64 位 arm64-v8a；如需同时包含 32 位 armeabi-v7a 请加 -Abi all
-powershell -ExecutionPolicy Bypass -File .\scripts\build-android-apk.ps1
+- 直接双击 `scripts\build-android-apk.bat`，或在**项目根目录 `remote-control/`** 执行：
+
+```bat
+cd /d D:\path\to\remote-control
+REM 默认仅编译主流 64 位 arm64-v8a；如需同时包含 32 位 armeabi-v7a 请加 -Abi all
+scripts\build-android-apk.bat
 ```
 
 脚本会自动完成：

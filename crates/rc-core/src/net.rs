@@ -1,5 +1,5 @@
 use chrono::Local;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,6 +10,9 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::audio::{
+    decode_ima_adpcm_block, encode_ima_adpcm_block, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE,
+};
 use crate::config::{AppConfig, ControlRecord, ImageQualityPreset, StorageManager};
 use crate::crypto::{build_auth_proof, verify_incoming_auth, KeyExchangePair, SessionCipher};
 use crate::file_transfer::{
@@ -18,12 +21,12 @@ use crate::file_transfer::{
     CLIPBOARD_AUTO_PULL_MAX_BYTES,
 };
 use crate::platform::{
-    clipboard_stage_dir, now_ms, CapturedFrame, ClipboardFactory, ClipboardPayload,
-    ClipboardWatcherAdapter, DecodedFrame, HostPlatform,
+    clipboard_stage_dir, now_ms, AudioCapturer, CapturedFrame, ClipboardFactory, ClipboardPayload,
+    ClipboardWatcherAdapter, DecodedFrame, FrameCapturer, HostPlatform,
 };
 use crate::protocol::{
-    session_tag_u32, ClipboardFileMeta, PeerMessage, RelayHandshakePacket, RemoteFileEntry,
-    SignalMessage, UdpProbePacket, MAX_RELAY_FRAME_LEN, MAX_SIGNAL_FRAME_LEN,
+    session_tag_u32, ClipboardFileMeta, MonitorInfo, PeerMessage, RelayHandshakePacket,
+    RemoteFileEntry, SignalMessage, UdpProbePacket, MAX_RELAY_FRAME_LEN, MAX_SIGNAL_FRAME_LEN,
     UDP_CHUNK_PAYLOAD_MAX, UDP_MAGIC, UDP_PKT_DATA_CHUNK, UDP_PKT_PUNCH_PING, UDP_PKT_PUNCH_PONG,
 };
 
@@ -83,8 +86,20 @@ pub struct ViewerSessionView {
     pub remote_height: u32,
     pub peer_local_owner_busy: bool,
     pub latest_frame: Option<(u32, DecodedFrame)>,
+    pub latest_h264: Option<(u32, u32, u32, bool, Vec<u8>)>,
     pub status_text: String,
     pub file_manager: FileManagerUiState,
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor: i32,
+    pub audio_enabled: bool,
+    pub audio_pcm_queue: VecDeque<Vec<i16>>,
+    pub capture_backend: String,
+    pub codec_name: String,
+    pub bitrate_kbps: u32,
+    pub prefer_h264: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempt: u8,
+    pub reconnect_max_attempts: u8,
 }
 
 pub struct IncomingSessionView {
@@ -808,6 +823,18 @@ async fn perform_account_login(
     }
 }
 
+struct ViewerReconnectState {
+    target_id: String,
+    raw_code: String,
+    attempt: u8,
+    max_attempts: u8,
+    next_retry_at: tokio::time::Instant,
+}
+
+enum EngineInternalEvent {
+    ViewerUnexpectedDrop { session_id: String, reason: String },
+}
+
 async fn run_engine_loop(
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
@@ -827,6 +854,9 @@ async fn run_engine_loop(
     let mut pending_controlled: Option<PendingControlledHandshake> = None;
     let mut viewer_handle: Option<ActiveSessionHandle> = None;
     let mut incoming_handle: Option<ActiveSessionHandle> = None;
+    let mut last_viewer_target: Option<(String, String)> = None;
+    let mut reconnect_state: Option<ViewerReconnectState> = None;
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<EngineInternalEvent>();
 
     loop {
         let (server_host, http_port, signal_port, device_id, device_name, mut auth_token, expires_at) = {
@@ -949,6 +979,18 @@ async fn run_engine_loop(
                                     st.connecting_hint = None;
                                     st.push_toast("未连接到信令服务器，请检查「网络与画质」配置");
                                 }
+                                UiCommand::DisconnectViewer => {
+                                    last_viewer_target = None;
+                                    reconnect_state = None;
+                                    pending_ctrl = None;
+                                    if let Some(vh) = viewer_handle.take() {
+                                        let _ = vh.stop_tx.send(true);
+                                    }
+                                    let mut st = shared.lock().unwrap();
+                                    st.viewer = None;
+                                    st.connecting_hint = None;
+                                    st.request_repaint();
+                                }
                                 _ => {}
                             }
                         }
@@ -987,7 +1029,7 @@ async fn run_engine_loop(
             device_name,
             os_name: host.os_name(),
             local_addrs: lan_addrs,
-            version: "1.0.0".to_string(),
+            version: "1.0.1".to_string(),
             auth_token: auth_token.clone(),
         });
 
@@ -997,11 +1039,121 @@ async fn run_engine_loop(
 
         let mut hb_interval = tokio::time::interval(Duration::from_secs(15));
         hb_interval.tick().await;
+        let mut reconnect_tick = tokio::time::interval(Duration::from_millis(400));
+        reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let mut reconnect_requested = false;
 
         loop {
             tokio::select! {
+                _ = reconnect_tick.tick() => {
+                    let due = reconnect_state
+                        .as_ref()
+                        .map(|r| tokio::time::Instant::now() >= r.next_retry_at)
+                        .unwrap_or(false);
+                    if due && pending_ctrl.is_none() {
+                        if let Some(mut r) = reconnect_state.take() {
+                            if r.attempt > r.max_attempts {
+                                let mut st = shared.lock().unwrap();
+                                st.viewer = None;
+                                st.connecting_hint = None;
+                                st.push_toast("弱网自动重连失败，请检查网络后重试");
+                            } else {
+                                let (my_id, my_name, force_relay) = {
+                                    let mut st = shared.lock().unwrap();
+                                    if let Some(v) = &mut st.viewer {
+                                        v.reconnecting = true;
+                                        v.reconnect_attempt = r.attempt;
+                                        v.reconnect_max_attempts = r.max_attempts;
+                                        v.status_text = format!(
+                                            "网络波动，正在自动重连 ({}/{})...",
+                                            r.attempt, r.max_attempts
+                                        );
+                                    }
+                                    st.request_repaint();
+                                    (
+                                        st.config.device_id.clone(),
+                                        st.config.device_name.clone(),
+                                        st.config.force_relay,
+                                    )
+                                };
+                                let session_id = Uuid::new_v4().to_string();
+                                let kx = KeyExchangePair::generate();
+                                let auth_proof = if r.raw_code.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    build_auth_proof(&session_id, &r.target_id, r.raw_code.trim())
+                                };
+                                let cands = udp_mux.local_candidates();
+                                let _ = sig_out_tx.send(SignalMessage::ConnectReq {
+                                    session_id: session_id.clone(),
+                                    from_device_id: my_id,
+                                    from_device_name: my_name,
+                                    target_device_id: r.target_id.clone(),
+                                    auth_proof,
+                                    controller_public_key: kx.public_hex.clone(),
+                                    controller_candidates: cands,
+                                    force_relay,
+                                    same_owner: false,
+                                });
+                                pending_ctrl = Some(PendingControllerHandshake {
+                                    session_id,
+                                    target_id: r.target_id.clone(),
+                                    raw_code: r.raw_code.clone(),
+                                    kx,
+                                    force_relay,
+                                });
+                                r.attempt = r.attempt.saturating_add(1);
+                                let backoff_ms = match r.attempt {
+                                    2 => 2000,
+                                    3 => 3000,
+                                    4 => 4000,
+                                    _ => 5000,
+                                };
+                                r.next_retry_at =
+                                    tokio::time::Instant::now() + Duration::from_millis(backoff_ms);
+                                reconnect_state = Some(r);
+                            }
+                        }
+                    }
+                }
+
+                Some(ev) = internal_rx.recv() => {
+                    match ev {
+                        EngineInternalEvent::ViewerUnexpectedDrop { session_id, reason } => {
+                            if viewer_handle
+                                .as_ref()
+                                .map(|h| h.session_id.as_str())
+                                == Some(session_id.as_str())
+                            {
+                                viewer_handle = None;
+                            }
+                            if let Some((target_id, raw_code)) = last_viewer_target.clone() {
+                                {
+                                    let mut st = shared.lock().unwrap();
+                                    if let Some(v) = &mut st.viewer {
+                                        v.reconnecting = true;
+                                        v.reconnect_attempt = 1;
+                                        v.reconnect_max_attempts = 5;
+                                        v.status_text = format!(
+                                            "网络波动 ({reason})，正在自动重连 (1/5)..."
+                                        );
+                                    }
+                                    st.request_repaint();
+                                }
+                                reconnect_state = Some(ViewerReconnectState {
+                                    target_id,
+                                    raw_code,
+                                    attempt: 1,
+                                    max_attempts: 5,
+                                    next_retry_at: tokio::time::Instant::now()
+                                        + Duration::from_millis(1200),
+                                });
+                            }
+                        }
+                    }
+                }
+
                 _ = hb_interval.tick() => {
                     let (dev_id, saved_ids) = {
                         let st = shared.lock().unwrap();
@@ -1045,6 +1197,9 @@ async fn run_engine_loop(
                             }
                         }
                         UiCommand::AccountLogout => {
+                            last_viewer_target = None;
+                            reconnect_state = None;
+                            pending_ctrl = None;
                             if let Some(vh) = viewer_handle.take() {
                                 let _ = vh.stop_tx.send(true);
                             }
@@ -1110,8 +1265,11 @@ async fn run_engine_loop(
                                     continue;
                                 }
                                 if pending_ctrl.is_some()
-                                    || st.viewer.as_ref().map(|v| v.peer_id.as_str())
-                                        == Some(norm_target.as_str())
+                                    || st
+                                        .viewer
+                                        .as_ref()
+                                        .map(|v| !v.reconnecting && v.peer_id.as_str() == norm_target.as_str())
+                                        .unwrap_or(false)
                                 {
                                     st.push_toast("正在连接或已连接该设备，请勿重复发起");
                                     continue;
@@ -1128,6 +1286,10 @@ async fn run_engine_loop(
                                 st.request_repaint();
                                 (st.config.device_id.clone(), st.config.device_name.clone(), st.config.force_relay)
                             };
+
+                            last_viewer_target =
+                                Some((norm_target.clone(), raw_code.trim().to_string()));
+                            reconnect_state = None;
 
                             if let Some(old) = viewer_handle.take() {
                                 let _ = old.stop_tx.send(true);
@@ -1211,6 +1373,9 @@ async fn run_engine_loop(
                             }
                         }
                         UiCommand::DisconnectViewer => {
+                            last_viewer_target = None;
+                            reconnect_state = None;
+                            pending_ctrl = None;
                             if let Some(vh) = viewer_handle.take() {
                                 let _ = vh.outbound_tx.send(PeerMessage::CloseSession {
                                     reason: "主控端主动结束会话".to_string(),
@@ -1491,6 +1656,20 @@ async fn run_engine_loop(
                                 continue;
                             }
                             if !accepted {
+                                let is_reconnecting = reconnect_state.is_some();
+                                let fatal_auth = reason.contains("验证码")
+                                    || reason.contains("互控")
+                                    || reason.contains("纯主控");
+                                if is_reconnecting && !fatal_auth {
+                                    let mut st = shared.lock().unwrap();
+                                    if let Some(v) = &mut st.viewer {
+                                        v.status_text = format!("重连等待中 ({reason})...");
+                                    }
+                                    st.request_repaint();
+                                    continue;
+                                }
+                                reconnect_state = None;
+                                last_viewer_target = None;
                                 let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
                                 let rec = ControlRecord {
                                     id: Uuid::new_v4().to_string(),
@@ -1507,10 +1686,13 @@ async fn run_engine_loop(
                                 let updated = storage.append_history(rec);
                                 let mut st = shared.lock().unwrap();
                                 st.history = updated;
+                                st.viewer = None;
                                 st.connecting_hint = None;
                                 st.push_toast(format!("连接失败: {reason}"));
                                 continue;
                             }
+
+                            reconnect_state = None;
 
                             let Ok(cipher) = pctrl.kx.derive_cipher(&controlled_public_key, &session_id) else {
                                 let mut st = shared.lock().unwrap();
@@ -1553,6 +1735,7 @@ async fn run_engine_loop(
                                 r_port,
                                 r_tok,
                                 sig_out_tx.clone(),
+                                internal_tx.clone(),
                                 udp_mux.clone(),
                                 shared.clone(),
                                 storage.clone(),
@@ -1777,6 +1960,7 @@ fn spawn_controller_session(
     relay_port: u16,
     relay_token: String,
     sig_out_tx: mpsc::UnboundedSender<SignalMessage>,
+    internal_tx: mpsc::UnboundedSender<EngineInternalEvent>,
     udp_mux: Arc<UdpMultiplexer>,
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
@@ -1794,6 +1978,12 @@ fn spawn_controller_session(
         let (my_device_id, p2p_timeout_ms, init_preset) = {
             let mut st = shared.lock().unwrap();
             st.connecting_hint = None;
+            let prev = st.viewer.take().filter(|v| v.peer_id == peer_id);
+            let prev_frame = prev.as_ref().and_then(|v| v.latest_frame.clone());
+            let prev_audio = prev.as_ref().map(|v| v.audio_enabled).unwrap_or(false);
+            let prev_h264 = prev.as_ref().map(|v| v.prefer_h264).unwrap_or(false);
+            let prev_mon = prev.as_ref().map(|v| v.active_monitor).unwrap_or(0);
+            let prev_mons = prev.as_ref().map(|v| v.monitors.clone()).unwrap_or_default();
             st.viewer = Some(ViewerSessionView {
                 peer_id: peer_id.clone(),
                 peer_name: if peer_name.is_empty() {
@@ -1807,13 +1997,27 @@ fn spawn_controller_session(
                 remote_width: init_w.max(1280),
                 remote_height: init_h.max(720),
                 peer_local_owner_busy: false,
-                latest_frame: None,
+                latest_frame: prev_frame,
+                latest_h264: None,
                 status_text: if force_relay {
                     "已启用强制中继，正在建立加密中继通道...".to_string()
                 } else {
                     "正在并发执行 UDP P2P 打洞...".to_string()
                 },
-                file_manager: FileManagerUiState::default(),
+                file_manager: prev
+                    .map(|v| v.file_manager)
+                    .unwrap_or_default(),
+                monitors: prev_mons,
+                active_monitor: prev_mon,
+                audio_enabled: prev_audio,
+                audio_pcm_queue: VecDeque::new(),
+                capture_backend: "DXGI".to_string(),
+                codec_name: "Tile-JPEG".to_string(),
+                bitrate_kbps: 0,
+                prefer_h264: prev_h264,
+                reconnecting: false,
+                reconnect_attempt: 0,
+                reconnect_max_attempts: 5,
             });
             st.request_repaint();
             (
@@ -1908,8 +2112,10 @@ fn spawn_controller_session(
 
         let mut transport_label = "未建连".to_string();
         let mut end_note = "连接已断开".to_string();
+        let mut session_was_established = false;
 
         if let Some(transport) = established {
+            session_was_established = true;
             let link_mode = match &transport {
                 EstablishedTransport::P2p { peer_addr, .. } => {
                     transport_label = "P2P 直连".to_string();
@@ -1924,6 +2130,8 @@ fn spawn_controller_session(
                 let mut st = shared.lock().unwrap();
                 if let Some(v) = &mut st.viewer {
                     v.link_mode = link_mode;
+                    v.reconnecting = false;
+                    v.reconnect_attempt = 0;
                     v.status_text = "安全加密传输中".to_string();
                 }
                 st.request_repaint();
@@ -1947,13 +2155,27 @@ fn spawn_controller_session(
 
         udp_mux.routes.write().await.remove(&tag);
 
+        let unexpected_drop = session_was_established
+            && !*stop_rx.borrow()
+            && !matches!(
+                end_note.as_str(),
+                "正常结束远控"
+                    | "主控端主动断开"
+                    | "被控端主动断开"
+                    | "被控端结束会话"
+                    | "被控端主动断开远控"
+            );
+
         let ended_wall = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let auth_label = match auth_type.as_str() {
             "PERMANENT" => "长期验证码",
             "SAME_OWNER" => "同账号免密直连",
             _ => "单次验证码",
         };
-        let end_note_toast = if end_note != "正常结束远控" && end_note != "主控端主动断开" {
+        let end_note_toast = if !unexpected_drop
+            && end_note != "正常结束远控"
+            && end_note != "主控端主动断开"
+        {
             Some(format!("远控会话已断开: {end_note}"))
         } else {
             None
@@ -1968,18 +2190,34 @@ fn spawn_controller_session(
             started_at: started_wall,
             ended_at: ended_wall,
             duration_sec: started_inst.elapsed().as_secs(),
-            result_note: end_note,
+            result_note: end_note.clone(),
         };
         let updated = storage.append_history(rec);
         {
             let mut st = shared.lock().unwrap();
             st.history = updated;
-            st.viewer = None;
-            if let Some(msg) = end_note_toast {
-                st.push_toast(msg);
-            } else {
+            if unexpected_drop {
+                if let Some(v) = &mut st.viewer {
+                    v.reconnecting = true;
+                    v.reconnect_attempt = 1;
+                    v.reconnect_max_attempts = 5;
+                    v.status_text = format!("网络波动 ({end_note})，正在自动重连...");
+                }
                 st.request_repaint();
+            } else {
+                st.viewer = None;
+                if let Some(msg) = end_note_toast {
+                    st.push_toast(msg);
+                } else {
+                    st.request_repaint();
+                }
             }
+        }
+        if unexpected_drop {
+            let _ = internal_tx.send(EngineInternalEvent::ViewerUnexpectedDrop {
+                session_id,
+                reason: end_note,
+            });
         }
     });
 
@@ -2330,6 +2568,8 @@ async fn run_controller_media_loop(
 
     let mut fps_counter: u32 = 0;
     let mut fps_window = Instant::now();
+    let mut rx_bytes_window: usize = 0;
+    let mut rx_rate_window = Instant::now();
     let mut udp_seq: u32 = 1;
     let mut canvas = ControllerCanvas::default();
     let mut file_engine = SessionFileEngine::default();
@@ -2404,6 +2644,7 @@ async fn run_controller_media_loop(
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        mirror_outbound_viewer_state(shared, &out_msg);
                         send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 1, &out_msg).await;
                         if is_close {
                             return "主控端主动断开".to_string();
@@ -2411,6 +2652,8 @@ async fn run_controller_media_loop(
                     }
                     Some((_src, pkt)) = udp_rx.recv() => {
                         last_recv = Instant::now();
+                        rx_bytes_window = rx_bytes_window.saturating_add(pkt.len());
+                        update_viewer_bitrate_if_due(shared, &mut rx_bytes_window, &mut rx_rate_window);
                         if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC && pkt[2] == UDP_PKT_PUNCH_PING {
                             let pong = build_punch_packet(UDP_PKT_PUNCH_PONG, session_tag);
                             let _ = udp_sock.send_to(&pong, peer_addr).await;
@@ -2506,6 +2749,7 @@ async fn run_controller_media_loop(
                     }
                     Some(out_msg) = outbound_rx.recv() => {
                         let is_close = matches!(out_msg, PeerMessage::CloseSession { .. });
+                        mirror_outbound_viewer_state(shared, &out_msg);
                         let _ = send_peer_msg_relay(&mut r_write, &cipher, 1, &out_msg).await;
                         if is_close {
                             break "主控端主动断开".to_string();
@@ -2515,6 +2759,8 @@ async fn run_controller_media_loop(
                         let Some(enc_full) = frame_opt else {
                             break "对端已断开中继会话".to_string();
                         };
+                        rx_bytes_window = rx_bytes_window.saturating_add(enc_full.len());
+                        update_viewer_bitrate_if_due(shared, &mut rx_bytes_window, &mut rx_rate_window);
                         match handle_controller_incoming_packet(
                             &enc_full,
                             &cipher,
@@ -2556,6 +2802,54 @@ struct ControllerCanvas {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+}
+
+fn mirror_outbound_viewer_state(shared: &Arc<Mutex<SharedAppState>>, msg: &PeerMessage) {
+    match msg {
+        PeerMessage::SetAudioEnabled { enabled } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.audio_enabled = *enabled;
+                if !*enabled {
+                    v.audio_pcm_queue.clear();
+                }
+            }
+            st.request_repaint();
+        }
+        PeerMessage::SetMonitor { monitor_index } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.active_monitor = *monitor_index;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::SetVideoCodec { prefer_h264 } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.prefer_h264 = *prefer_h264;
+            }
+            st.request_repaint();
+        }
+        _ => {}
+    }
+}
+
+fn update_viewer_bitrate_if_due(
+    shared: &Arc<Mutex<SharedAppState>>,
+    rx_bytes: &mut usize,
+    window: &mut Instant,
+) {
+    let elapsed = window.elapsed().as_secs_f32();
+    if elapsed >= 1.0 {
+        let kbps = (((*rx_bytes as f32) * 8.0) / (elapsed * 1000.0)).round() as u32;
+        *rx_bytes = 0;
+        *window = Instant::now();
+        let mut st = shared.lock().unwrap();
+        if let Some(v) = &mut st.viewer {
+            v.bitrate_kbps = kbps;
+        }
+        st.request_repaint();
+    }
 }
 
 enum ControllerAction {
@@ -2706,6 +3000,73 @@ fn handle_controller_incoming_packet(
                 v.peer_local_owner_busy = active;
             }
             st.request_repaint();
+        }
+        PeerMessage::MonitorList {
+            monitors,
+            active_index,
+        } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.monitors = monitors;
+                v.active_monitor = active_index;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::CodecStatus {
+            codec_name,
+            capture_backend,
+            ..
+        } => {
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.codec_name = codec_name;
+                v.capture_backend = capture_backend;
+            }
+            st.request_repaint();
+        }
+        PeerMessage::AudioFrame { adpcm_bytes, .. } => {
+            let pcm = decode_ima_adpcm_block(&adpcm_bytes);
+            if !pcm.is_empty() {
+                let mut st = shared.lock().unwrap();
+                if let Some(v) = &mut st.viewer {
+                    if v.audio_enabled {
+                        while v.audio_pcm_queue.len() >= 16 {
+                            v.audio_pcm_queue.pop_front();
+                        }
+                        v.audio_pcm_queue.push_back(pcm);
+                    }
+                }
+            }
+        }
+        PeerMessage::VideoH264Frame {
+            seq,
+            width,
+            height,
+            is_keyframe,
+            annex_b,
+        } => {
+            *fps_counter += 1;
+            let elapsed = fps_window.elapsed().as_secs_f32();
+            let updated_fps = if elapsed >= 1.0 {
+                let f = ((*fps_counter as f32) / elapsed).round() as u32;
+                *fps_counter = 0;
+                *fps_window = Instant::now();
+                Some(f)
+            } else {
+                None
+            };
+            let mut st = shared.lock().unwrap();
+            if let Some(v) = &mut st.viewer {
+                v.remote_width = width;
+                v.remote_height = height;
+                v.codec_name = "H.264".to_string();
+                if let Some(f) = updated_fps {
+                    v.fps = f;
+                }
+                v.latest_h264 = Some((seq, width, height, is_keyframe, annex_b));
+            }
+            st.request_repaint();
+            return ControllerAction::SendMessages(vec![PeerMessage::FrameAck { seq }]);
         }
         // ---- Plan A: File Transfer messages received by Controller ----
         PeerMessage::FileListResp {
@@ -3300,6 +3661,25 @@ async fn run_controlled_host_loop(
     let mut host_file_engine = SessionFileEngine::default();
     let mut clip_watcher = clipboard.create_watcher();
     let mut clip_seq: u32 = 1;
+    let mut audio_enabled = false;
+    let mut audio_capturer: Option<Box<dyn AudioCapturer>> = None;
+    let mut audio_seq: u32 = 1;
+    let mut quality_penalty: u8 = 0;
+    let mut last_backend = capture_pipe.backend_info();
+
+    let init_monitors = host.list_monitors();
+    if let Some(primary) = init_monitors.iter().find(|m| m.is_primary).or_else(|| init_monitors.first()) {
+        host.set_active_monitor_rect(primary.left, primary.top, primary.width, primary.height);
+    }
+    let init_monitor_msg = PeerMessage::MonitorList {
+        monitors: init_monitors,
+        active_index: 0,
+    };
+    let init_codec_msg = PeerMessage::CodecStatus {
+        codec_name: last_backend.1.to_string(),
+        capture_backend: last_backend.0.to_string(),
+        bitrate_kbps: 0,
+    };
 
     let mut guard_timer = tokio::time::interval(Duration::from_millis(45));
     guard_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3307,6 +3687,8 @@ async fn run_controlled_host_loop(
     file_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut clip_timer = tokio::time::interval(Duration::from_millis(450));
     clip_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut audio_timer = tokio::time::interval(Duration::from_millis(20));
+    audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     match transport {
         EstablishedTransport::P2p {
@@ -3324,9 +3706,39 @@ async fn run_controlled_host_loop(
             let mut assembler = UdpChunkAssembler::new();
             let mut last_recv = Instant::now();
 
+            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &init_monitor_msg).await;
+            send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &init_codec_msg).await;
+
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => return "被控端结束会话".to_string(),
+                    _ = audio_timer.tick() => {
+                        if audio_enabled {
+                            if audio_capturer.is_none() {
+                                audio_capturer = host.create_audio_capturer();
+                            }
+                            if let Some(cap) = audio_capturer.as_mut() {
+                                for _ in 0..3 {
+                                    let Some(pcm) = cap.poll_pcm_chunk() else {
+                                        break;
+                                    };
+                                    let adpcm = encode_ima_adpcm_block(&pcm);
+                                    if !adpcm.is_empty() {
+                                        let amsg = PeerMessage::AudioFrame {
+                                            seq: audio_seq,
+                                            sample_rate: AUDIO_SAMPLE_RATE,
+                                            channels: AUDIO_CHANNELS,
+                                            adpcm_bytes: adpcm,
+                                        };
+                                        audio_seq = audio_seq.wrapping_add(1);
+                                        send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &amsg).await;
+                                    }
+                                }
+                            }
+                        } else if audio_capturer.is_some() {
+                            audio_capturer = None;
+                        }
+                    }
                     _ = guard_timer.tick() => {
                         let (prio_enabled, hold_ms) = {
                             let st = shared.lock().unwrap();
@@ -3362,6 +3774,12 @@ async fn run_controlled_host_loop(
                             return "主控端心跳超时".to_string();
                         }
                         let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= 2 {
+                            quality_penalty = (quality_penalty + 2).min(22);
+                        } else if in_flight == 0 && quality_penalty > 0 {
+                            quality_penalty = quality_penalty.saturating_sub(1);
+                        }
+                        capture_pipe.set_quality_penalty(quality_penalty);
                         if in_flight >= P2P_MAX_IN_FLIGHT_FRAMES
                             && last_frame_sent_at.elapsed() < Duration::from_millis(450)
                         {
@@ -3371,6 +3789,16 @@ async fn run_controlled_host_loop(
                         let need_kf = force_keyframe;
                         if let Ok(Some(captured)) = capture_pipe.capture_frame(cap_preset, need_kf) {
                             force_keyframe = false;
+                            let cur_backend = capture_pipe.backend_info();
+                            if cur_backend != last_backend {
+                                last_backend = cur_backend;
+                                let cstatus = PeerMessage::CodecStatus {
+                                    codec_name: cur_backend.1.to_string(),
+                                    capture_backend: cur_backend.0.to_string(),
+                                    bitrate_kbps: 0,
+                                };
+                                send_peer_msg_p2p(&udp_sock, peer_addr, session_tag, &mut udp_seq, &cipher, 2, &cstatus).await;
+                            }
                             let cur_seq = frame_seq;
                             let vmsg = match captured {
                                 CapturedFrame::Full { width, height, jpeg_bytes } => PeerMessage::VideoFrame {
@@ -3384,6 +3812,13 @@ async fn run_controlled_host_loop(
                                     frame_width,
                                     frame_height,
                                     tiles,
+                                },
+                                CapturedFrame::H264 { width, height, is_keyframe, annex_b } => PeerMessage::VideoH264Frame {
+                                    seq: cur_seq,
+                                    width,
+                                    height,
+                                    is_keyframe,
+                                    annex_b,
                                 },
                             };
                             frame_seq = frame_seq.wrapping_add(1);
@@ -3416,6 +3851,8 @@ async fn run_controlled_host_loop(
                                 &mut next_fps,
                                 &mut force_keyframe,
                                 &mut last_acked_seq,
+                                &mut audio_enabled,
+                                &mut *capture_pipe,
                                 &mut host_file_engine,
                                 &mut *clip_watcher,
                                 host.as_ref(),
@@ -3453,10 +3890,42 @@ async fn run_controlled_host_loop(
                 }
             });
 
+            let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &init_monitor_msg).await;
+            let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &init_codec_msg).await;
+
             let mut last_recv = Instant::now();
             let exit_reason = loop {
                 tokio::select! {
                     _ = stop_rx.changed() => break "被控端结束会话".to_string(),
+                    _ = audio_timer.tick() => {
+                        if audio_enabled {
+                            if audio_capturer.is_none() {
+                                audio_capturer = host.create_audio_capturer();
+                            }
+                            if let Some(cap) = audio_capturer.as_mut() {
+                                for _ in 0..3 {
+                                    let Some(pcm) = cap.poll_pcm_chunk() else {
+                                        break;
+                                    };
+                                    let adpcm = encode_ima_adpcm_block(&pcm);
+                                    if !adpcm.is_empty() {
+                                        let amsg = PeerMessage::AudioFrame {
+                                            seq: audio_seq,
+                                            sample_rate: AUDIO_SAMPLE_RATE,
+                                            channels: AUDIO_CHANNELS,
+                                            adpcm_bytes: adpcm,
+                                        };
+                                        audio_seq = audio_seq.wrapping_add(1);
+                                        if send_peer_msg_relay(&mut r_write, &cipher, 2, &amsg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if audio_capturer.is_some() {
+                            audio_capturer = None;
+                        }
+                    }
                     _ = guard_timer.tick() => {
                         let (prio_enabled, hold_ms) = {
                             let st = shared.lock().unwrap();
@@ -3494,6 +3963,12 @@ async fn run_controlled_host_loop(
                             break "主控端心跳超时".to_string();
                         }
                         let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
+                        if in_flight >= 1 {
+                            quality_penalty = (quality_penalty + 2).min(24);
+                        } else if quality_penalty > 0 {
+                            quality_penalty = quality_penalty.saturating_sub(1);
+                        }
+                        capture_pipe.set_quality_penalty(quality_penalty);
                         if in_flight >= RELAY_MAX_IN_FLIGHT_FRAMES
                             && last_frame_sent_at.elapsed() < Duration::from_millis(1200)
                         {
@@ -3502,6 +3977,16 @@ async fn run_controlled_host_loop(
                         let need_kf = force_keyframe;
                         if let Ok(Some(captured)) = capture_pipe.capture_frame(preset, need_kf) {
                             force_keyframe = false;
+                            let cur_backend = capture_pipe.backend_info();
+                            if cur_backend != last_backend {
+                                last_backend = cur_backend;
+                                let cstatus = PeerMessage::CodecStatus {
+                                    codec_name: cur_backend.1.to_string(),
+                                    capture_backend: cur_backend.0.to_string(),
+                                    bitrate_kbps: 0,
+                                };
+                                let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &cstatus).await;
+                            }
                             let cur_seq = frame_seq;
                             let vmsg = match captured {
                                 CapturedFrame::Full { width, height, jpeg_bytes } => PeerMessage::VideoFrame {
@@ -3515,6 +4000,13 @@ async fn run_controlled_host_loop(
                                     frame_width,
                                     frame_height,
                                     tiles,
+                                },
+                                CapturedFrame::H264 { width, height, is_keyframe, annex_b } => PeerMessage::VideoH264Frame {
+                                    seq: cur_seq,
+                                    width,
+                                    height,
+                                    is_keyframe,
+                                    annex_b,
                                 },
                             };
                             frame_seq = frame_seq.wrapping_add(1);
@@ -3545,6 +4037,8 @@ async fn run_controlled_host_loop(
                             &mut relay_fps,
                             &mut force_keyframe,
                             &mut last_acked_seq,
+                            &mut audio_enabled,
+                            &mut *capture_pipe,
                             &mut host_file_engine,
                             &mut *clip_watcher,
                             host.as_ref(),
@@ -3579,6 +4073,8 @@ fn process_controlled_command(
     target_fps: &mut u8,
     force_keyframe: &mut bool,
     last_acked_seq: &mut u32,
+    audio_enabled: &mut bool,
+    capture_pipe: &mut dyn FrameCapturer,
     host_file_engine: &mut SessionFileEngine,
     clip_watcher: &mut dyn ClipboardWatcherAdapter,
     host: &dyn HostPlatform,
@@ -3605,6 +4101,60 @@ fn process_controlled_command(
         }
         PeerMessage::SetFrameRate { max_fps } => {
             *target_fps = max_fps.clamp(15, 60);
+            ControlledAction::None
+        }
+        PeerMessage::SetCursorOverlay { show_dot } => {
+            capture_pipe.set_cursor_overlay(show_dot);
+            ControlledAction::None
+        }
+        PeerMessage::SetMonitor { monitor_index } => {
+            let monitors = host.list_monitors();
+            capture_pipe.set_monitor(monitor_index);
+            if monitor_index < 0 {
+                if let (Some(min_l), Some(min_t), Some(max_r), Some(max_b)) = (
+                    monitors.iter().map(|m| m.left).min(),
+                    monitors.iter().map(|m| m.top).min(),
+                    monitors.iter().map(|m| m.left + m.width as i32).max(),
+                    monitors.iter().map(|m| m.top + m.height as i32).max(),
+                ) {
+                    host.set_active_monitor_rect(
+                        min_l,
+                        min_t,
+                        (max_r - min_l).max(1) as u32,
+                        (max_b - min_t).max(1) as u32,
+                    );
+                }
+            } else if let Some(m) = monitors
+                .iter()
+                .find(|m| m.index as i32 == monitor_index)
+                .or_else(|| monitors.first())
+            {
+                host.set_active_monitor_rect(m.left, m.top, m.width, m.height);
+            }
+            *force_keyframe = true;
+            ControlledAction::SendReply(PeerMessage::MonitorList {
+                monitors,
+                active_index: monitor_index,
+            })
+        }
+        PeerMessage::SetAudioEnabled { enabled } => {
+            *audio_enabled = enabled;
+            ControlledAction::None
+        }
+        PeerMessage::SetVideoCodec { prefer_h264 } => {
+            capture_pipe.set_prefer_h264(prefer_h264);
+            *force_keyframe = true;
+            let (backend, codec) = capture_pipe.backend_info();
+            ControlledAction::SendReply(PeerMessage::CodecStatus {
+                codec_name: codec.to_string(),
+                capture_backend: backend.to_string(),
+                bitrate_kbps: 0,
+            })
+        }
+        PeerMessage::LockScreen => {
+            if let Err(err) = host.lock_screen() {
+                warn!("LockScreen ignored: {err}");
+            }
             ControlledAction::None
         }
         PeerMessage::CloseSession { reason } => ControlledAction::Closed(reason),

@@ -1,6 +1,6 @@
 [package]
 name = "rc-mobile-ffi"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "C-ABI FFI bridge exposing rc-core to Flutter (Android & iOS) mobile clients"
 

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio_win;
+mod capture_dxgi;
 mod clipboard_win;
 mod desktop_win;
 mod platform_win;

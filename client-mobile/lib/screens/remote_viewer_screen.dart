@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -10,6 +11,8 @@ import '../models/app_state.dart';
 import '../theme/app_theme.dart';
 
 enum _TouchControlMode { trackpad, direct }
+
+const String _kImeSentinel = '\u200B';
 
 class RemoteViewerScreen extends StatefulWidget {
   final RcController controller;
@@ -26,6 +29,24 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   bool _hudVisible = true;
   bool _shortcutBarOpen = false;
   bool _dragLockActive = false;
+  bool _mouseWheelOpen = false;
+  double? _mouseDockBottom;
+  double? _wheelRightOffset;
+  double? _wheelBottomOffset;
+  bool _rotaryDragging = false;
+  bool _rotaryHasRotated = false;
+  double _rotaryLastAngle = 0.0;
+  double _rotaryAngleAccum = 0.0;
+  double _rotaryKnobAngle = -math.pi / 2;
+  int _rotarySpinDir = 0; // 1 = counter-clockwise (up), -1 = clockwise (down), 0 = idle
+
+  // #2 Direct live keyboard (zero-modal, zero-send-button IME bridge)
+  bool _liveKeyboardOpen = false;
+  bool _liveImeResetting = false;
+  final TextEditingController _liveImeCtrl = TextEditingController(
+    text: _kImeSentinel,
+  );
+  final FocusNode _liveImeFocus = FocusNode();
 
   // Sticky modifier key states
   bool _modCtrl = false;
@@ -57,10 +78,18 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     super.initState();
     WakelockPlus.enable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _liveImeCtrl.addListener(_onLiveImeChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      // #3 Cursor dedup: hide remote built-in red dot in trackpad mode (we draw crisp white arrow)
+      widget.controller.setCursorOverlay(_mode == _TouchControlMode.direct);
+    });
   }
 
   @override
   void dispose() {
+    _liveImeCtrl.removeListener(_onLiveImeChanged);
+    _liveImeCtrl.dispose();
+    _liveImeFocus.dispose();
     _releaseAllHeldInputs();
     WakelockPlus.disable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -127,6 +156,117 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
       button: 0,
       pressed: next,
     );
+  }
+
+  void _resetRotaryWheelState() {
+    if (_rotaryDragging || _rotarySpinDir != 0) {
+      setState(() {
+        _rotaryDragging = false;
+        _rotaryHasRotated = false;
+        _rotaryAngleAccum = 0.0;
+        _rotarySpinDir = 0;
+      });
+    } else {
+      _rotaryDragging = false;
+      _rotaryHasRotated = false;
+      _rotaryAngleAccum = 0.0;
+      _rotarySpinDir = 0;
+    }
+  }
+
+  void _onRotaryPointerDown(PointerDownEvent event, double dialSize) {
+    final center = dialSize * 0.5;
+    final dx = event.localPosition.dx - center;
+    final dy = event.localPosition.dy - center;
+    final dist = math.sqrt(dx * dx + dy * dy);
+    // Ignore touches inside the center middle-click button
+    if (dist < 28.0) return;
+    final angle = math.atan2(dy, dx);
+    setState(() {
+      _rotaryDragging = true;
+      _rotaryHasRotated = false;
+      _rotaryLastAngle = angle;
+      _rotaryKnobAngle = angle;
+      _rotaryAngleAccum = 0.0;
+      _rotarySpinDir = 0;
+    });
+  }
+
+  void _onRotaryPointerMove(PointerMoveEvent event, double dialSize) {
+    if (!_rotaryDragging) return;
+    final center = dialSize * 0.5;
+    final dx = event.localPosition.dx - center;
+    final dy = event.localPosition.dy - center;
+    final dist = math.sqrt(dx * dx + dy * dy);
+    if (dist < 14.0) return;
+
+    final curAngle = math.atan2(dy, dx);
+    var delta = curAngle - _rotaryLastAngle;
+    while (delta > math.pi) {
+      delta -= 2 * math.pi;
+    }
+    while (delta < -math.pi) {
+      delta += 2 * math.pi;
+    }
+    _rotaryLastAngle = curAngle;
+    _rotaryKnobAngle = curAngle;
+    _rotaryAngleAccum += delta;
+    if (delta.abs() > 0.025) {
+      _rotaryHasRotated = true;
+    }
+
+    // ~24 deg per scroll tick (15 notches per full revolution)
+    // Clockwise (delta > 0) => scroll down (-120); Counter-clockwise (delta < 0) => scroll up (+120)
+    const stepRad = 0.42;
+    var spinDir = _rotarySpinDir;
+    while (_rotaryAngleAccum >= stepRad) {
+      widget.controller.sendPointerWheel(-120);
+      HapticFeedback.selectionClick();
+      _rotaryAngleAccum -= stepRad;
+      spinDir = -1;
+      _rotaryHasRotated = true;
+    }
+    while (_rotaryAngleAccum <= -stepRad) {
+      widget.controller.sendPointerWheel(120);
+      HapticFeedback.selectionClick();
+      _rotaryAngleAccum += stepRad;
+      spinDir = 1;
+      _rotaryHasRotated = true;
+    }
+    setState(() {
+      _rotarySpinDir = spinDir;
+    });
+  }
+
+  void _onRotaryPointerUp(PointerUpEvent event, double dialSize) {
+    if (_rotaryDragging && !_rotaryHasRotated) {
+      // Quick tap on top/bottom half of the ring for single-notch micro-scroll
+      final dy = event.localPosition.dy - dialSize * 0.5;
+      if (dy < -12.0) {
+        HapticFeedback.lightImpact();
+        widget.controller.sendPointerWheel(120);
+      } else if (dy > 12.0) {
+        HapticFeedback.lightImpact();
+        widget.controller.sendPointerWheel(-120);
+      }
+    }
+    _resetRotaryWheelState();
+  }
+
+  double _resolveMouseDockBottom(
+    Size viewport,
+    double safeTop,
+    double safeBottom,
+  ) {
+    final minBottom = _hudVisible
+        ? (safeBottom + (_shortcutBarOpen ? 168.0 : 76.0))
+        : (safeBottom + 20.0);
+    final maxBottom = math.max(
+      minBottom,
+      viewport.height - safeTop - (_hudVisible ? 96.0 : 64.0),
+    );
+    final desired = _mouseDockBottom ?? (minBottom + 10.0);
+    return desired.clamp(minBottom, maxBottom);
   }
 
   void _toggleModifier(String name) {
@@ -234,86 +374,101 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     }
   }
 
-  void _showTextInputDialog() {
-    final ctrl = TextEditingController();
+  void _resetLiveImeSentinel() {
+    _liveImeResetting = true;
+    _liveImeCtrl.value = const TextEditingValue(
+      text: _kImeSentinel,
+      selection: TextSelection.collapsed(offset: 1),
+    );
+    _liveImeResetting = false;
+  }
+
+  void _onLiveImeChanged() {
+    if (_liveImeResetting || !_liveKeyboardOpen) return;
+    final val = _liveImeCtrl.value;
+    // Wait for CJK IME composing (e.g. pinyin pre-edit) to commit before transmitting
+    if (val.composing.isValid && !val.composing.isCollapsed) {
+      return;
+    }
+    final raw = val.text;
+    if (raw.isEmpty) {
+      widget.controller.sendKeyTap(WinVk.backspace);
+      _resetLiveImeSentinel();
+      return;
+    }
+    final committed = raw.replaceAll(_kImeSentinel, '');
+    if (committed.isNotEmpty) {
+      widget.controller.sendTextInput(committed);
+      _resetLiveImeSentinel();
+    } else if (val.selection.baseOffset != 1) {
+      _resetLiveImeSentinel();
+    }
+  }
+
+  void _openLiveKeyboard() {
+    setState(() {
+      _liveKeyboardOpen = true;
+      _mouseWheelOpen = false;
+    });
+    _resetLiveImeSentinel();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _liveImeFocus.requestFocus();
+      }
+    });
+  }
+
+  void _closeLiveKeyboard() {
+    _liveImeFocus.unfocus();
+    if (_liveKeyboardOpen) {
+      setState(() => _liveKeyboardOpen = false);
+    }
+  }
+
+  void _cycleMonitor(ViewerSessionModel viewer) {
+    if (viewer.monitors.length <= 1) return;
+    final int nextIdx;
+    if (viewer.activeMonitor < 0) {
+      nextIdx = 0;
+    } else if (viewer.activeMonitor + 1 < viewer.monitors.length) {
+      nextIdx = viewer.activeMonitor + 1;
+    } else {
+      nextIdx = -1; // Combined virtual screen
+    }
+    widget.controller.setMonitor(nextIdx);
+  }
+
+  String _monitorShortLabel(ViewerSessionModel viewer) {
+    if (viewer.activeMonitor < 0) {
+      return '全屏(${viewer.monitors.length})';
+    }
+    return '屏${viewer.activeMonitor + 1}';
+  }
+
+  String _formatBitrate(int kbps) {
+    if (kbps >= 1000) {
+      return '${(kbps / 1000.0).toStringAsFixed(1)}Mbps';
+    }
+    return '${kbps}kbps';
+  }
+
+  void _showFileTransferSheet() {
+    _closeLiveKeyboard();
+    final curPath = widget.controller.state.viewer?.remotePath ?? '';
+    widget.controller.fileListRemote(curPath);
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.only(
-          left: 16,
-          right: 16,
-          top: 16,
-          bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.keyboard),
-                const SizedBox(width: 8),
-                const Text(
-                  '输入文本发送到远端电脑',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip: '退格',
-                  icon: const Icon(Icons.backspace_outlined),
-                  onPressed: () => widget.controller.sendKeyTap(WinVk.backspace),
-                ),
-                IconButton(
-                  tooltip: '回车',
-                  icon: const Icon(Icons.keyboard_return),
-                  onPressed: () => widget.controller.sendKeyTap(WinVk.enter),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: ctrl,
-                    autofocus: true,
-                    textInputAction: TextInputAction.send,
-                    decoration: const InputDecoration(
-                      hintText: '支持中文、英文、符号直接输入...',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                    onSubmitted: (val) {
-                      if (val.isNotEmpty) {
-                        widget.controller.sendTextInput(val);
-                        ctrl.clear();
-                      } else {
-                        widget.controller.sendKeyTap(WinVk.enter);
-                      }
-                    },
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: () {
-                    final val = ctrl.text;
-                    if (val.isNotEmpty) {
-                      widget.controller.sendTextInput(val);
-                      ctrl.clear();
-                    }
-                  },
-                  child: const Text('发送'),
-                ),
-              ],
-            ),
-          ],
-        ),
+      backgroundColor: const Color(0xFF171A22),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
       ),
+      builder: (_) => _MobileFileTransferSheet(controller: widget.controller),
     );
   }
 
   void _showQualitySheet(MobileAppState st) {
+    final viewer = st.viewer;
     showModalBottomSheet<void>(
       context: context,
       builder: (ctx) => SafeArea(
@@ -323,9 +478,19 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                '画质与帧率设置',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+              Row(
+                children: [
+                  const Text(
+                    '画质与传输设置',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                  ),
+                  const Spacer(),
+                  if (viewer != null)
+                    Text(
+                      '${viewer.captureBackend} · ${viewer.codecName} · ${_formatBitrate(viewer.bitrateKbps)}',
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                    ),
+                ],
               ),
               const SizedBox(height: 12),
               const Text('画面分辨率 / 压缩质量', style: TextStyle(fontSize: 13)),
@@ -416,10 +581,12 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
       },
       child: Scaffold(
         backgroundColor: Colors.black,
+        resizeToAvoidBottomInset: false,
         body: LayoutBuilder(
           builder: (context, constraints) {
             final viewport = Size(constraints.maxWidth, constraints.maxHeight);
             final videoRect = _computeTransformedRect(viewport, remoteW, remoteH);
+            final isLandscapeViewport = viewport.width > viewport.height;
 
             return Stack(
               children: [
@@ -428,6 +595,11 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTapUp: (details) {
+                      // #1 Tap blank canvas auto-collapses rotary wheel cleanly
+                      if (_mouseWheelOpen) {
+                        _resetRotaryWheelState();
+                        setState(() => _mouseWheelOpen = false);
+                      }
                       if (_mode == _TouchControlMode.direct) {
                         final norm =
                             _screenToNorm(details.localPosition, videoRect);
@@ -510,14 +682,21 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                             _wheelAccum -= (_wheelAccum > 0 ? stepPx : -stepPx);
                           }
                         } else {
+                          // #3 Focal-point pinch zoom: keeps the point under the user's fingers anchored
                           final nextZoom =
                               (_gestureStartZoom * details.scale).clamp(1.0, 4.5);
-                          final panDelta =
-                              details.localFocalPoint - _gestureStartFocal;
+                          final vpCenter =
+                              Offset(viewport.width * 0.5, viewport.height * 0.5);
+                          final startFocalRel = _gestureStartFocal - vpCenter;
+                          final curFocalRel = details.localFocalPoint - vpCenter;
+                          final scaleRatio = nextZoom / _gestureStartZoom;
+                          final rawPan =
+                              (_gestureStartPan - startFocalRel) * scaleRatio +
+                                  curFocalRel;
                           setState(() {
                             _zoom = nextZoom;
                             _pan = _clampPan(
-                              _gestureStartPan + panDelta,
+                              rawPan,
                               viewport,
                               remoteW,
                               remoteH,
@@ -683,7 +862,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                                     ),
                                   ),
                                   Text(
-                                    '${viewer.rttMs}ms · ${viewer.fps}FPS · ${viewer.remoteWidth}×${viewer.remoteHeight} · ${st.qualityLabel}',
+                                    '${viewer.rttMs}ms · ${viewer.fps}FPS · ${viewer.captureBackend} ${_formatBitrate(viewer.bitrateKbps)}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -694,17 +873,121 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                                 ],
                               ),
                             ),
+                            const SizedBox(width: 4),
+                            if (viewer.monitors.length > 1) ...[
+                              Material(
+                                color: RcColors.accent.withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(8),
+                                child: InkWell(
+                                  borderRadius: BorderRadius.circular(8),
+                                  onTap: () => _cycleMonitor(viewer),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 4,
+                                    ),
+                                    child: Text(
+                                      _monitorShortLabel(viewer),
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            Material(
+                              color: Colors.white.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(8),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () => _showQualitySheet(st),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: Colors.white24),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(
+                                        Icons.hd_outlined,
+                                        color: Colors.white,
+                                        size: 14,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        st.qualityLabel,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '双向文件传输',
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
+                              color: Colors.white,
+                              icon: const Icon(Icons.folder_outlined),
+                              onPressed: _showFileTransferSheet,
+                            ),
+                            IconButton(
+                              tooltip: viewer.audioEnabled ? '静音远端声音' : '开启远端声音',
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
+                              color: viewer.audioEnabled
+                                  ? Colors.greenAccent
+                                  : Colors.white70,
+                              icon: Icon(
+                                viewer.audioEnabled
+                                    ? Icons.volume_up
+                                    : Icons.volume_off_outlined,
+                              ),
+                              onPressed: () => widget.controller
+                                  .setAudioEnabled(!viewer.audioEnabled),
+                            ),
                             if (_zoom > 1.05)
                               IconButton(
                                 tooltip: '重置缩放',
-                                iconSize: 20,
+                                iconSize: 19,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
                                 color: Colors.white,
                                 icon: const Icon(Icons.fit_screen),
                                 onPressed: _resetZoom,
                               ),
                             IconButton(
                               tooltip: _landscapeLocked ? '解除横屏锁定' : '切换横屏',
-                              iconSize: 20,
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
                               color: Colors.white,
                               icon: Icon(_landscapeLocked
                                   ? Icons.screen_rotation_alt
@@ -713,7 +996,12 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                             ),
                             IconButton(
                               tooltip: '隐藏工具栏',
-                              iconSize: 20,
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
                               color: Colors.white70,
                               icon: const Icon(Icons.visibility_off_outlined),
                               onPressed: () =>
@@ -721,7 +1009,12 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                             ),
                             IconButton(
                               tooltip: '断开远控',
-                              iconSize: 20,
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 32,
+                                minHeight: 32,
+                              ),
                               color: Colors.redAccent,
                               icon: const Icon(Icons.close),
                               onPressed: _confirmDisconnect,
@@ -768,8 +1061,54 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   ),
 
+                // #9 Weak-network auto-reconnect banner (preserves last rendered frame)
+                if (viewer.reconnecting)
+                  Positioned(
+                    top: _hudVisible ? 74 : 14,
+                    left: 16,
+                    right: 16,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.amber.shade800.withValues(alpha: 0.94),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: Colors.amber.shade200),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                '网络波动，正在自动重连 (${viewer.reconnectAttempt}/${viewer.reconnectMaxAttempts})... 保留当前画面',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  )
                 // Remote local user priority notice banner
-                if (viewer.peerLocalOwnerBusy)
+                else if (viewer.peerLocalOwnerBusy)
                   Positioned(
                     top: _hudVisible ? 74 : 14,
                     left: 0,
@@ -792,8 +1131,8 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   ),
 
-                // 3. Bottom Control & Shortcut Toolbar
-                if (_hudVisible)
+                // 3. Bottom Control & Shortcut Toolbar (auto-centered in landscape #1)
+                if (_hudVisible && !_liveKeyboardOpen)
                   Positioned(
                     left: 0,
                     right: 0,
@@ -804,104 +1143,94 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           if (_shortcutBarOpen) _buildShortcutStrip(),
-                          Container(
-                            margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.72),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: Colors.white12),
-                            ),
-                            child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              child: Row(
-                                children: [
-                                  _toolChip(
-                                    icon: _mode == _TouchControlMode.trackpad
-                                        ? Icons.mouse
-                                        : Icons.touch_app,
-                                    label: _mode == _TouchControlMode.trackpad
-                                        ? '触控板'
-                                        : '直触',
-                                    active: true,
-                                    onTap: () {
-                                      setState(() {
-                                        _mode = _mode == _TouchControlMode.trackpad
-                                            ? _TouchControlMode.direct
-                                            : _TouchControlMode.trackpad;
-                                      });
-                                    },
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.pan_tool_alt_outlined,
-                                    label: _dragLockActive ? '松开左键' : '拖拽锁',
-                                    active: _dragLockActive,
-                                    onTap: _toggleDragLock,
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.ads_click,
-                                    label: '右键',
-                                    onTap: () => widget.controller
-                                        .sendClick(_cursorX, _cursorY, button: 1),
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.radio_button_checked,
-                                    label: '中键',
-                                    onTap: () => widget.controller
-                                        .sendClick(_cursorX, _cursorY, button: 2),
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.keyboard_arrow_up,
-                                    label: '上滚',
-                                    onTap: () =>
-                                        widget.controller.sendPointerWheel(120),
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.keyboard_arrow_down,
-                                    label: '下滚',
-                                    onTap: () =>
-                                        widget.controller.sendPointerWheel(-120),
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.keyboard_alt_outlined,
-                                    label: '输入',
-                                    onTap: _showTextInputDialog,
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.shortcut,
-                                    label: '快捷键',
-                                    active: _shortcutBarOpen,
-                                    onTap: () => setState(
-                                        () => _shortcutBarOpen = !_shortcutBarOpen),
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.content_paste_go,
-                                    label: '传剪贴板',
-                                    onTap: () async {
-                                      final ok = await widget.controller
-                                          .pushLocalClipboardToRemote();
-                                      if (context.mounted) {
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          SnackBar(
-                                            duration:
-                                                const Duration(milliseconds: 1200),
-                                            content: Text(ok
-                                                ? '已推送本机剪贴板文本至远端电脑'
-                                                : '本机剪贴板暂无文本'),
-                                          ),
+                          Align(
+                            alignment: isLandscapeViewport
+                                ? Alignment.center
+                                : Alignment.centerLeft,
+                            child: Container(
+                              margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.72),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: Colors.white12),
+                              ),
+                              child: SingleChildScrollView(
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _toolChip(
+                                      icon: _mode == _TouchControlMode.trackpad
+                                          ? Icons.mouse
+                                          : Icons.touch_app,
+                                      label: _mode == _TouchControlMode.trackpad
+                                          ? '触控板'
+                                          : '直触',
+                                      active: true,
+                                      onTap: () {
+                                        final nextMode =
+                                            _mode == _TouchControlMode.trackpad
+                                                ? _TouchControlMode.direct
+                                                : _TouchControlMode.trackpad;
+                                        setState(() => _mode = nextMode);
+                                        // #3 Cursor dedup toggle synced to host
+                                        widget.controller.setCursorOverlay(
+                                          nextMode == _TouchControlMode.direct,
                                         );
-                                      }
-                                    },
-                                  ),
-                                  _toolChip(
-                                    icon: Icons.hd_outlined,
-                                    label: st.qualityLabel,
-                                    onTap: () => _showQualitySheet(st),
-                                  ),
-                                ],
+                                      },
+                                    ),
+                                    _toolChip(
+                                      icon: Icons.keyboard_alt_outlined,
+                                      label: '输入',
+                                      active: _liveKeyboardOpen,
+                                      onTap: _openLiveKeyboard,
+                                    ),
+                                    _toolChip(
+                                      icon: Icons.ads_click,
+                                      label: '右键',
+                                      onTap: () => widget.controller
+                                          .sendClick(_cursorX, _cursorY, button: 1),
+                                    ),
+                                    _toolChip(
+                                      icon: Icons.shortcut,
+                                      label: '快捷键',
+                                      active: _shortcutBarOpen,
+                                      onTap: () => setState(() =>
+                                          _shortcutBarOpen = !_shortcutBarOpen),
+                                    ),
+                                    _toolChip(
+                                      icon: Icons.content_paste_go,
+                                      label: '传剪贴板',
+                                      onTap: () async {
+                                        final ok = await widget.controller
+                                            .pushLocalClipboardToRemote();
+                                        if (context.mounted) {
+                                          ScaffoldMessenger.of(context)
+                                              .showSnackBar(
+                                            SnackBar(
+                                              duration: const Duration(
+                                                milliseconds: 1200,
+                                              ),
+                                              content: Text(ok
+                                                  ? '已推送本机剪贴板文本至远端电脑'
+                                                  : '本机剪贴板暂无文本'),
+                                            ),
+                                          );
+                                        }
+                                      },
+                                    ),
+                                    _toolChip(
+                                      icon: Icons.pan_tool_alt_outlined,
+                                      label: _dragLockActive ? '松开左键' : '拖拽锁',
+                                      active: _dragLockActive,
+                                      onTap: _toggleDragLock,
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
@@ -909,9 +1238,398 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       ),
                     ),
                   ),
+
+                // #2 Direct Live Keyboard Floating 1-line Accessory Bar (zero modal, zero Send button)
+                if (_liveKeyboardOpen)
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: MediaQuery.of(context).viewInsets.bottom,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF171B24).withValues(alpha: 0.96),
+                        border: const Border(
+                          top: BorderSide(color: Colors.white24, width: 1.0),
+                        ),
+                      ),
+                      child: SafeArea(
+                        top: false,
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: RcColors.accent.withValues(alpha: 0.28),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: const Text(
+                                '实时直输',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: _liveImeCtrl,
+                                focusNode: _liveImeFocus,
+                                autofocus: true,
+                                autocorrect: false,
+                                enableSuggestions: true,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 13,
+                                ),
+                                textInputAction: TextInputAction.newline,
+                                decoration: const InputDecoration(
+                                  isDense: true,
+                                  contentPadding: EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 6,
+                                  ),
+                                  hintText: '直接打字即刻同步到远端电脑...',
+                                  hintStyle: TextStyle(
+                                    color: Colors.white54,
+                                    fontSize: 12,
+                                  ),
+                                  border: InputBorder.none,
+                                ),
+                                onSubmitted: (_) {
+                                  widget.controller.sendKeyTap(WinVk.enter);
+                                  _resetLiveImeSentinel();
+                                  _liveImeFocus.requestFocus();
+                                },
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '退格',
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 34,
+                                minHeight: 34,
+                              ),
+                              color: Colors.white,
+                              icon: const Icon(Icons.backspace_outlined),
+                              onPressed: () =>
+                                  widget.controller.sendKeyTap(WinVk.backspace),
+                            ),
+                            IconButton(
+                              tooltip: '回车',
+                              iconSize: 19,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 34,
+                                minHeight: 34,
+                              ),
+                              color: Colors.white,
+                              icon: const Icon(Icons.keyboard_return),
+                              onPressed: () =>
+                                  widget.controller.sendKeyTap(WinVk.enter),
+                            ),
+                            TextButton(
+                              onPressed: _closeLiveKeyboard,
+                              style: TextButton.styleFrom(
+                                foregroundColor: Colors.white70,
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                                minimumSize: const Size(44, 32),
+                              ),
+                              child: const Text('收起',
+                                  style: TextStyle(fontSize: 12)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // 4. Bottom-Right Edge-Docked Floating Mouse Button / Draggable Rotary Wheel
+                if (!_liveKeyboardOpen)
+                  _buildFloatingMouseControl(context, viewport),
               ],
             );
           },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFloatingMouseControl(BuildContext context, Size viewport) {
+    final padding = MediaQuery.of(context).padding;
+    final dockBottom = _resolveMouseDockBottom(
+      viewport,
+      padding.top,
+      padding.bottom,
+    );
+
+    if (!_mouseWheelOpen) {
+      return Positioned(
+        right: padding.right,
+        bottom: dockBottom,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onVerticalDragUpdate: (details) {
+            final minBottom = _hudVisible
+                ? (padding.bottom + (_shortcutBarOpen ? 168.0 : 76.0))
+                : (padding.bottom + 20.0);
+            final maxBottom = math.max(
+              minBottom,
+              viewport.height - padding.top - (_hudVisible ? 96.0 : 64.0),
+            );
+            setState(() {
+              _mouseDockBottom =
+                  (dockBottom - details.delta.dy).clamp(minBottom, maxBottom);
+            });
+          },
+          onTap: () {
+            HapticFeedback.selectionClick();
+            setState(() => _mouseWheelOpen = true);
+          },
+          child: Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: _hudVisible ? 0.74 : 0.56),
+              borderRadius: const BorderRadius.horizontal(
+                left: Radius.circular(22),
+              ),
+              border: const Border(
+                left: BorderSide(color: Colors.white24, width: 1.1),
+                top: BorderSide(color: Colors.white24, width: 1.1),
+                bottom: BorderSide(color: Colors.white24, width: 1.1),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.35),
+                  blurRadius: 8,
+                  offset: const Offset(-2, 2),
+                ),
+              ],
+            ),
+            child: const Center(
+              child: Icon(
+                Icons.mouse,
+                color: Colors.white,
+                size: 20,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    const dialSize = 152.0;
+    final minDialBottom = _hudVisible
+        ? (padding.bottom + (_shortcutBarOpen ? 168.0 : 76.0))
+        : (padding.bottom + 18.0);
+    final maxDialBottom = math.max(
+      minDialBottom,
+      viewport.height - padding.top - (_hudVisible ? 74.0 : 24.0) - dialSize,
+    );
+    final maxDialRight = math.max(
+      12.0,
+      viewport.width - padding.left - padding.right - dialSize - 12.0,
+    );
+    final dialBottom =
+        (_wheelBottomOffset ?? (dockBottom - (dialSize - 44) * 0.5))
+            .clamp(minDialBottom, maxDialBottom);
+    final dialRight = (_wheelRightOffset ?? 12.0).clamp(8.0, maxDialRight);
+
+    return Positioned(
+      right: padding.right + dialRight,
+      bottom: dialBottom,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {},
+        child: SizedBox(
+          width: dialSize,
+          height: dialSize,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // Circular Rotary Scroll Track (Clockwise = Down, Counter-Clockwise = Up)
+              Positioned.fill(
+                child: Listener(
+                  behavior: HitTestBehavior.opaque,
+                  onPointerDown: (e) => _onRotaryPointerDown(e, dialSize),
+                  onPointerMove: (e) => _onRotaryPointerMove(e, dialSize),
+                  onPointerUp: (e) => _onRotaryPointerUp(e, dialSize),
+                  onPointerCancel: (_) => _resetRotaryWheelState(),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Colors.black.withValues(alpha: 0.78),
+                      border: Border.all(color: Colors.white24, width: 1.2),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.48),
+                          blurRadius: 16,
+                          offset: const Offset(0, 4),
+                        ),
+                      ],
+                    ),
+                    child: CustomPaint(
+                      painter: _RotaryScrollWheelPainter(
+                        knobAngle: _rotaryKnobAngle,
+                        dragging: _rotaryDragging,
+                        spinDir: _rotarySpinDir,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+              // Subtle top/bottom micro-scroll markers (visual cues; touch passes through to Listener)
+              const Positioned(
+                top: 9,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Center(
+                    child: Icon(
+                      Icons.keyboard_arrow_up,
+                      color: Colors.white60,
+                      size: 16,
+                    ),
+                  ),
+                ),
+              ),
+              const Positioned(
+                bottom: 9,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Center(
+                    child: Icon(
+                      Icons.keyboard_arrow_down,
+                      color: Colors.white60,
+                      size: 16,
+                    ),
+                  ),
+                ),
+              ),
+
+              // Center button: Middle Click (tap = middle click; drag = move wheel freely #1)
+              Center(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanUpdate: (details) {
+                    setState(() {
+                      _wheelRightOffset = (dialRight - details.delta.dx)
+                          .clamp(8.0, maxDialRight);
+                      _wheelBottomOffset = (dialBottom - details.delta.dy)
+                          .clamp(minDialBottom, maxDialBottom);
+                    });
+                  },
+                  child: Material(
+                    color: Colors.white.withValues(alpha: 0.14),
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () {
+                        HapticFeedback.lightImpact();
+                        widget.controller.sendClick(_cursorX, _cursorY, button: 2);
+                      },
+                      child: Container(
+                        width: 54,
+                        height: 54,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: Colors.white30,
+                            width: 1.0,
+                          ),
+                        ),
+                        child: const Center(
+                          child: Text(
+                            '中键',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
+              // Top-left rim badge: Drag handle to reposition wheel anywhere (#1)
+              Positioned(
+                top: -2,
+                left: -2,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanUpdate: (details) {
+                    setState(() {
+                      _wheelRightOffset = (dialRight - details.delta.dx)
+                          .clamp(8.0, maxDialRight);
+                      _wheelBottomOffset = (dialBottom - details.delta.dy)
+                          .clamp(minDialBottom, maxDialBottom);
+                    });
+                  },
+                  child: Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.88),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white30, width: 1.0),
+                    ),
+                    child: const Icon(
+                      Icons.open_with,
+                      color: Colors.white70,
+                      size: 14,
+                    ),
+                  ),
+                ),
+              ),
+
+              // Top-right rim badge: Collapse back to docked mouse icon
+              Positioned(
+                top: -2,
+                right: -2,
+                child: Material(
+                  color: Colors.black.withValues(alpha: 0.88),
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () {
+                      _resetRotaryWheelState();
+                      HapticFeedback.selectionClick();
+                      setState(() => _mouseWheelOpen = false);
+                    },
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white30, width: 1.0),
+                      ),
+                      child: const Icon(
+                        Icons.close,
+                        color: Colors.white,
+                        size: 15,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1071,6 +1789,605 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
         ),
       ),
     );
+  }
+}
+
+class _MobileFileTransferSheet extends StatefulWidget {
+  final RcController controller;
+
+  const _MobileFileTransferSheet({required this.controller});
+
+  @override
+  State<_MobileFileTransferSheet> createState() =>
+      _MobileFileTransferSheetState();
+}
+
+class _MobileFileTransferSheetState extends State<_MobileFileTransferSheet> {
+  int _tab = 0; // 0 = Remote PC, 1 = Local Phone
+  String _localDir = '';
+  List<FileSystemEntity> _localEntries = [];
+  String? _localError;
+
+  @override
+  void initState() {
+    super.initState();
+    _localDir = widget.controller.localDownloadDir;
+    _loadLocalDir(_localDir);
+  }
+
+  void _loadLocalDir(String path) {
+    try {
+      final dir = Directory(path);
+      if (!dir.existsSync()) {
+        setState(() {
+          _localDir = path;
+          _localEntries = [];
+          _localError = '目录不存在或无访问权限';
+        });
+        return;
+      }
+      final items = dir.listSync(followLinks: false);
+      items.sort((a, b) {
+        final aDir = a is Directory ? 0 : 1;
+        final bDir = b is Directory ? 0 : 1;
+        if (aDir != bDir) return aDir.compareTo(bDir);
+        return a.path.toLowerCase().compareTo(b.path.toLowerCase());
+      });
+      setState(() {
+        _localDir = path;
+        _localEntries = items;
+        _localError = null;
+      });
+    } catch (e) {
+      setState(() {
+        _localDir = path;
+        _localEntries = [];
+        _localError = '无法读取目录: $e';
+      });
+    }
+  }
+
+  String _parentRemotePath(String cur) {
+    final trimmed = cur.trim();
+    if (trimmed.isEmpty) return '';
+    final clean = trimmed.replaceAll('/', '\\');
+    if (clean.length <= 3 && clean.endsWith(':\\')) return '';
+    final withoutTrailing =
+        clean.endsWith('\\') ? clean.substring(0, clean.length - 1) : clean;
+    final idx = withoutTrailing.lastIndexOf('\\');
+    if (idx < 0) return '';
+    if (idx == 2 && withoutTrailing[1] == ':') {
+      return '${withoutTrailing.substring(0, 2)}\\';
+    }
+    return withoutTrailing.substring(0, idx);
+  }
+
+  String _formatSize(int bytes) {
+    if (bytes >= 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+    }
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '$bytes B';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.controller,
+      builder: (context, _) {
+        final viewer = widget.controller.state.viewer;
+        final remotePath = viewer?.remotePath ?? '';
+        final remoteEntries = viewer?.remoteEntries ?? const [];
+        final transfers = viewer?.transfers ?? const [];
+        final activeTransfers =
+            transfers.where((t) => t.status == 'in_progress').toList();
+
+        return SafeArea(
+          child: SizedBox(
+            height: MediaQuery.of(context).size.height * 0.72,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.swap_horiz,
+                          color: Colors.white, size: 20),
+                      const SizedBox(width: 8),
+                      const Text(
+                        '双向文件传输',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        icon: const Icon(Icons.close,
+                            color: Colors.white70, size: 20),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      ChoiceChip(
+                        label: const Text('远端电脑'),
+                        selected: _tab == 0,
+                        onSelected: (_) => setState(() => _tab = 0),
+                      ),
+                      const SizedBox(width: 8),
+                      ChoiceChip(
+                        label: const Text('手机本机'),
+                        selected: _tab == 1,
+                        onSelected: (_) {
+                          setState(() => _tab = 1);
+                          _loadLocalDir(_localDir);
+                        },
+                      ),
+                      const Spacer(),
+                      if (_tab == 0)
+                        IconButton(
+                          tooltip: '刷新远端目录',
+                          icon: const Icon(Icons.refresh,
+                              color: Colors.white70, size: 19),
+                          onPressed: () =>
+                              widget.controller.fileListRemote(remotePath),
+                        ),
+                    ],
+                  ),
+                  if (activeTransfers.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                            color: RcColors.accent.withValues(alpha: 0.45)),
+                      ),
+                      child: Column(
+                        children: activeTransfers.take(2).map((t) {
+                          final pct = (t.progress * 100).round();
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  t.direction == 'download'
+                                      ? Icons.download
+                                      : Icons.upload,
+                                  color: RcColors.accentLight,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 6),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${t.fileName} ($pct%)',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 3),
+                                      LinearProgressIndicator(
+                                        value: t.progress,
+                                        color: RcColors.accent,
+                                        backgroundColor: Colors.white12,
+                                        minHeight: 4,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: '取消传输',
+                                  icon: const Icon(Icons.cancel_outlined,
+                                      color: Colors.redAccent, size: 18),
+                                  onPressed: () => widget.controller
+                                      .fileCancel(t.transferId),
+                                ),
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  if (_tab == 0)
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              if (remotePath.isNotEmpty)
+                                IconButton(
+                                  tooltip: '返回上级',
+                                  icon: const Icon(Icons.arrow_upward,
+                                      color: Colors.white70, size: 18),
+                                  onPressed: () => widget.controller
+                                      .fileListRemote(
+                                          _parentRemotePath(remotePath)),
+                                ),
+                              Expanded(
+                                child: Text(
+                                  remotePath.isEmpty ? '此电脑 (磁盘列表)' : remotePath,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          Expanded(
+                            child: viewer?.remoteLoading == true
+                                ? const Center(
+                                    child: CircularProgressIndicator())
+                                : viewer?.remoteError != null
+                                    ? Center(
+                                        child: Text(
+                                          viewer!.remoteError!,
+                                          style: const TextStyle(
+                                              color: Colors.redAccent),
+                                        ),
+                                      )
+                                    : ListView.separated(
+                                        itemCount: remoteEntries.length,
+                                        separatorBuilder: (_, __) =>
+                                            const Divider(
+                                                height: 1,
+                                                color: Colors.white10),
+                                        itemBuilder: (ctx, i) {
+                                          final entry = remoteEntries[i];
+                                          return ListTile(
+                                            dense: true,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 4),
+                                            leading: Icon(
+                                              entry.isDir
+                                                  ? Icons.folder
+                                                  : Icons
+                                                      .insert_drive_file_outlined,
+                                              color: entry.isDir
+                                                  ? Colors.amber
+                                                  : Colors.white70,
+                                              size: 20,
+                                            ),
+                                            title: Text(
+                                              entry.name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 13,
+                                              ),
+                                            ),
+                                            subtitle: entry.isDir
+                                                ? null
+                                                : Text(
+                                                    _formatSize(entry.size),
+                                                    style: const TextStyle(
+                                                      color: Colors.white54,
+                                                      fontSize: 11,
+                                                    ),
+                                                  ),
+                                            trailing: entry.isDir
+                                                ? const Icon(
+                                                    Icons.chevron_right,
+                                                    color: Colors.white38,
+                                                    size: 18,
+                                                  )
+                                                : IconButton(
+                                                    tooltip: '下载到手机',
+                                                    icon: const Icon(
+                                                      Icons.download_outlined,
+                                                      color:
+                                                          RcColors.accentLight,
+                                                      size: 20,
+                                                    ),
+                                                    onPressed: () {
+                                                      widget.controller
+                                                          .fileDownload(
+                                                              entry.path);
+                                                      ScaffoldMessenger.of(
+                                                              context)
+                                                          .showSnackBar(
+                                                        SnackBar(
+                                                          duration:
+                                                              const Duration(
+                                                                  seconds: 1),
+                                                          content: Text(
+                                                              '开始下载: ${entry.name}'),
+                                                        ),
+                                                      );
+                                                    },
+                                                  ),
+                                            onTap: entry.isDir
+                                                ? () => widget.controller
+                                                    .fileListRemote(entry.path)
+                                                : null,
+                                          );
+                                        },
+                                      ),
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: [
+                                ActionChip(
+                                  label: const Text('应用下载'),
+                                  onPressed: () => _loadLocalDir(
+                                      widget.controller.localDownloadDir),
+                                ),
+                                if (Platform.isAndroid) ...[
+                                  const SizedBox(width: 6),
+                                  ActionChip(
+                                    label: const Text('手机 Download'),
+                                    onPressed: () => _loadLocalDir(
+                                        '/storage/emulated/0/Download'),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  ActionChip(
+                                    label: const Text('相册 DCIM'),
+                                    onPressed: () => _loadLocalDir(
+                                        '/storage/emulated/0/DCIM/Camera'),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '上传目标: ${remotePath.isEmpty ? "远端默认下载目录" : remotePath}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 11,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Expanded(
+                            child: _localError != null
+                                ? Center(
+                                    child: Text(
+                                      _localError!,
+                                      style: const TextStyle(
+                                          color: Colors.white60, fontSize: 12),
+                                    ),
+                                  )
+                                : _localEntries.isEmpty
+                                    ? const Center(
+                                        child: Text(
+                                          '当前目录暂无文件',
+                                          style: TextStyle(
+                                              color: Colors.white54,
+                                              fontSize: 12),
+                                        ),
+                                      )
+                                    : ListView.separated(
+                                        itemCount: _localEntries.length,
+                                        separatorBuilder: (_, __) =>
+                                            const Divider(
+                                                height: 1,
+                                                color: Colors.white10),
+                                        itemBuilder: (ctx, i) {
+                                          final ent = _localEntries[i];
+                                          final isDir = ent is Directory;
+                                          final name = ent.path
+                                              .split(Platform.pathSeparator)
+                                              .last;
+                                          final size = isDir
+                                              ? 0
+                                              : (ent as File).lengthSync();
+                                          return ListTile(
+                                            dense: true,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 4),
+                                            leading: Icon(
+                                              isDir
+                                                  ? Icons.folder
+                                                  : Icons
+                                                      .insert_drive_file_outlined,
+                                              color: isDir
+                                                  ? Colors.amber
+                                                  : Colors.white70,
+                                              size: 20,
+                                            ),
+                                            title: Text(
+                                              name,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 13,
+                                              ),
+                                            ),
+                                            subtitle: isDir
+                                                ? null
+                                                : Text(
+                                                    _formatSize(size),
+                                                    style: const TextStyle(
+                                                      color: Colors.white54,
+                                                      fontSize: 11,
+                                                    ),
+                                                  ),
+                                            trailing: isDir
+                                                ? const Icon(
+                                                    Icons.chevron_right,
+                                                    color: Colors.white38,
+                                                    size: 18,
+                                                  )
+                                                : IconButton(
+                                                    tooltip: '上传到远端电脑',
+                                                    icon: const Icon(
+                                                      Icons.upload_outlined,
+                                                      color: Colors.greenAccent,
+                                                      size: 20,
+                                                    ),
+                                                    onPressed: () {
+                                                      widget.controller
+                                                          .fileUpload(ent.path,
+                                                              remotePath);
+                                                      ScaffoldMessenger.of(
+                                                              context)
+                                                          .showSnackBar(
+                                                        SnackBar(
+                                                          duration:
+                                                              const Duration(
+                                                                  seconds: 1),
+                                                          content: Text(
+                                                              '开始上传: $name'),
+                                                        ),
+                                                      );
+                                                    },
+                                                  ),
+                                            onTap: isDir
+                                                ? () => _loadLocalDir(ent.path)
+                                                : null,
+                                          );
+                                        },
+                                      ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _RotaryScrollWheelPainter extends CustomPainter {
+  final double knobAngle;
+  final bool dragging;
+  final int spinDir; // -1 = clockwise (down), 1 = counter-clockwise (up), 0 = idle
+
+  const _RotaryScrollWheelPainter({
+    required this.knobAngle,
+    required this.dragging,
+    required this.spinDir,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final trackR = size.width * 0.5 - 24.0;
+
+    // 1. Subtle recessed circular jog-wheel track
+    canvas.drawCircle(
+      center,
+      trackR,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.08)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 26.0,
+    );
+
+    // 2. 24 radial tactile tick marks along the wheel rim
+    final tickPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.18)
+      ..strokeWidth = 1.1
+      ..strokeCap = StrokeCap.round;
+    for (var i = 0; i < 24; i++) {
+      final a = (i / 24.0) * 2 * math.pi;
+      final isMajor = i % 6 == 0;
+      final r1 = trackR - (isMajor ? 10.0 : 7.0);
+      final r2 = trackR + (isMajor ? 10.0 : 7.0);
+      canvas.drawLine(
+        Offset(center.dx + r1 * math.cos(a), center.dy + r1 * math.sin(a)),
+        Offset(center.dx + r2 * math.cos(a), center.dy + r2 * math.sin(a)),
+        tickPaint,
+      );
+    }
+
+    // 3. Active spin direction glow arc behind the orbiting knob
+    if (dragging && spinDir != 0) {
+      final arcColor = spinDir < 0
+          ? RcColors.accent.withValues(alpha: 0.65) // Clockwise -> Down
+          : Colors.lightBlueAccent.withValues(alpha: 0.65); // CCW -> Up
+      final sweep = spinDir < 0 ? -0.95 : 0.95;
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: trackR),
+        knobAngle,
+        sweep,
+        false,
+        Paint()
+          ..color = arcColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 10.0
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    // 4. Orbiting tactile knob handle on the circular track
+    final knobCenter = Offset(
+      center.dx + trackR * math.cos(knobAngle),
+      center.dy + trackR * math.sin(knobAngle),
+    );
+    if (dragging) {
+      canvas.drawCircle(
+        knobCenter,
+        13.0,
+        Paint()
+          ..color = (spinDir > 0 ? Colors.lightBlueAccent : RcColors.accent)
+              .withValues(alpha: 0.35),
+      );
+    }
+    canvas.drawCircle(
+      knobCenter,
+      8.5,
+      Paint()
+        ..color = dragging
+            ? (spinDir > 0 ? Colors.lightBlueAccent : RcColors.accentLight)
+            : RcColors.accent.withValues(alpha: 0.90),
+    );
+    canvas.drawCircle(
+      knobCenter,
+      8.5,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _RotaryScrollWheelPainter oldDelegate) {
+    return oldDelegate.knobAngle != knobAngle ||
+        oldDelegate.dragging != dragging ||
+        oldDelegate.spinDir != spinDir;
   }
 }
 

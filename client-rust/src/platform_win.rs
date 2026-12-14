@@ -2,15 +2,17 @@ use std::path::PathBuf;
 
 use rc_core::config::ImageQualityPreset;
 use rc_core::platform::{
-    CapturedFrame, ClipboardFactory, ClipboardPayload, ClipboardWatcherAdapter, FrameCapturer,
-    HostPlatform,
+    AudioCapturer, CapturedFrame, ClipboardFactory, ClipboardPayload, ClipboardWatcherAdapter,
+    FrameCapturer, HostPlatform,
 };
+use rc_core::protocol::MonitorInfo;
 
+use crate::audio_win::WasapiLoopbackCapturer;
 use crate::clipboard_win::ClipboardWatcher;
 use crate::desktop_win::{
     apply_key_action, apply_pointer_button, apply_pointer_move, apply_pointer_wheel,
-    apply_text_input, lock_workstation, poll_local_user_activity, screen_dimensions,
-    trigger_ctrl_alt_del, FrameCapturePipeline,
+    apply_text_input, list_monitors, lock_workstation, poll_local_user_activity, screen_dimensions,
+    set_active_monitor_rect, trigger_ctrl_alt_del, FrameCapturePipeline,
 };
 
 struct WindowsFrameCapturer {
@@ -24,6 +26,26 @@ impl FrameCapturer for WindowsFrameCapturer {
         force_keyframe: bool,
     ) -> Result<Option<CapturedFrame>, String> {
         self.inner.capture_frame(preset, force_keyframe)
+    }
+
+    fn set_monitor(&mut self, monitor_index: i32) {
+        self.inner.set_monitor(monitor_index);
+    }
+
+    fn set_cursor_overlay(&mut self, show_dot: bool) {
+        self.inner.set_cursor_overlay(show_dot);
+    }
+
+    fn set_prefer_h264(&mut self, prefer: bool) {
+        self.inner.set_prefer_h264(prefer);
+    }
+
+    fn set_quality_penalty(&mut self, penalty: u8) {
+        self.inner.set_quality_penalty(penalty);
+    }
+
+    fn backend_info(&self) -> (&'static str, &'static str) {
+        self.inner.backend_info()
     }
 }
 
@@ -42,10 +64,22 @@ impl HostPlatform for WindowsHostPlatform {
         screen_dimensions()
     }
 
+    fn list_monitors(&self) -> Vec<MonitorInfo> {
+        list_monitors()
+    }
+
+    fn set_active_monitor_rect(&self, left: i32, top: i32, width: u32, height: u32) {
+        set_active_monitor_rect(left, top, width, height);
+    }
+
     fn create_capturer(&self) -> Box<dyn FrameCapturer> {
         Box::new(WindowsFrameCapturer {
             inner: FrameCapturePipeline::new(),
         })
+    }
+
+    fn create_audio_capturer(&self) -> Option<Box<dyn AudioCapturer>> {
+        WasapiLoopbackCapturer::start().map(|c| Box::new(c) as Box<dyn AudioCapturer>)
     }
 
     fn poll_local_user_activity(&self, hold_ms: u64) -> bool {

@@ -23,18 +23,27 @@ final class RcFrameHandle extends Struct {
   external int capacity;
 }
 
-class DecodedVideoFrame {
+class BorrowedVideoFrame {
   final int seq;
   final int width;
   final int height;
-  final Uint8List rgba;
+  final Uint8List rgbaView;
+  final void Function() _onDispose;
+  bool _disposed = false;
 
-  const DecodedVideoFrame({
+  BorrowedVideoFrame({
     required this.seq,
     required this.width,
     required this.height,
-    required this.rgba,
-  });
+    required this.rgbaView,
+    required void Function() onDispose,
+  }) : _onDispose = onDispose;
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _onDispose();
+  }
 }
 
 typedef _InitNative = Int32 Function(
@@ -79,6 +88,15 @@ typedef _KeyActionDart = int Function(int, int);
 
 typedef _Uint8IntNative = Int32 Function(Uint8);
 typedef _Uint8IntDart = int Function(int);
+
+typedef _Int32IntNative = Int32 Function(Int32);
+typedef _Int32IntDart = int Function(int);
+
+typedef _Uint32IntNative = Int32 Function(Uint32);
+typedef _Uint32IntDart = int Function(int);
+
+typedef _TakeAudioNative = Int32 Function(Pointer<Int16>, Size);
+typedef _TakeAudioDart = int Function(Pointer<Int16>, int);
 
 typedef _TakeFrameNative = Int32 Function(Uint32, Pointer<RcFrameHandle>);
 typedef _TakeFrameDart = int Function(int, Pointer<RcFrameHandle>);
@@ -131,10 +149,30 @@ class RcMobileBindings {
             'rc_mobile_send_text_input'),
         _sendCtrlAltDel = lib.lookupFunction<_NoArgIntNative, _NoArgIntDart>(
             'rc_mobile_send_ctrl_alt_del'),
+        _sendLockScreen = lib.lookupFunction<_NoArgIntNative, _NoArgIntDart>(
+            'rc_mobile_send_lock_screen'),
         _setQuality = lib.lookupFunction<_Uint8IntNative, _Uint8IntDart>(
             'rc_mobile_set_quality'),
         _setFrameRate = lib.lookupFunction<_Uint8IntNative, _Uint8IntDart>(
             'rc_mobile_set_frame_rate'),
+        _setCursorOverlay = lib.lookupFunction<_Int32IntNative, _Int32IntDart>(
+            'rc_mobile_set_cursor_overlay'),
+        _setMonitor = lib.lookupFunction<_Int32IntNative, _Int32IntDart>(
+            'rc_mobile_set_monitor'),
+        _setAudioEnabled = lib.lookupFunction<_Int32IntNative, _Int32IntDart>(
+            'rc_mobile_set_audio_enabled'),
+        _takeAudioPcm = lib.lookupFunction<_TakeAudioNative, _TakeAudioDart>(
+            'rc_mobile_take_audio_pcm'),
+        _setVideoCodec = lib.lookupFunction<_Int32IntNative, _Int32IntDart>(
+            'rc_mobile_set_video_codec'),
+        _fileListRemote = lib.lookupFunction<_OneStrIntNative, _OneStrIntDart>(
+            'rc_mobile_file_list_remote'),
+        _fileDownload = lib.lookupFunction<_TwoStrIntNative, _TwoStrIntDart>(
+            'rc_mobile_file_download'),
+        _fileUpload = lib.lookupFunction<_TwoStrIntNative, _TwoStrIntDart>(
+            'rc_mobile_file_upload'),
+        _fileCancel = lib.lookupFunction<_Uint32IntNative, _Uint32IntDart>(
+            'rc_mobile_file_cancel'),
         _pushClipboardText =
             lib.lookupFunction<_OneStrIntNative, _OneStrIntDart>(
                 'rc_mobile_push_clipboard_text'),
@@ -181,8 +219,18 @@ class RcMobileBindings {
   final _KeyActionDart _sendKeyAction;
   final _OneStrIntDart _sendTextInput;
   final _NoArgIntDart _sendCtrlAltDel;
+  final _NoArgIntDart _sendLockScreen;
   final _Uint8IntDart _setQuality;
   final _Uint8IntDart _setFrameRate;
+  final _Int32IntDart _setCursorOverlay;
+  final _Int32IntDart _setMonitor;
+  final _Int32IntDart _setAudioEnabled;
+  final _TakeAudioDart _takeAudioPcm;
+  final _Int32IntDart _setVideoCodec;
+  final _OneStrIntDart _fileListRemote;
+  final _TwoStrIntDart _fileDownload;
+  final _TwoStrIntDart _fileUpload;
+  final _Uint32IntDart _fileCancel;
   final _OneStrIntDart _pushClipboardText;
   final _GetStringDart _takeRemoteClipboardText;
   final _TakeFrameDart _takeLatestFrame;
@@ -323,9 +371,63 @@ class RcMobileBindings {
 
   int sendCtrlAltDel() => _sendCtrlAltDel();
 
+  int sendLockScreen() => _sendLockScreen();
+
   int setQuality(int presetIdx) => _setQuality(presetIdx);
 
   int setFrameRate(int maxFps) => _setFrameRate(maxFps);
+
+  int setCursorOverlay(bool showDot) => _setCursorOverlay(showDot ? 1 : 0);
+
+  int setMonitor(int monitorIndex) => _setMonitor(monitorIndex);
+
+  int setAudioEnabled(bool enabled) => _setAudioEnabled(enabled ? 1 : 0);
+
+  Uint8List? takeAudioPcmBytes({int maxSamples = 2048}) {
+    final buf = calloc<Int16>(maxSamples);
+    try {
+      final n = _takeAudioPcm(buf, maxSamples);
+      if (n <= 0) return null;
+      return Uint8List.fromList(buf.cast<Uint8>().asTypedList(n * 2));
+    } finally {
+      calloc.free(buf);
+    }
+  }
+
+  int setVideoCodec(bool preferH264) => _setVideoCodec(preferH264 ? 1 : 0);
+
+  int fileListRemote(String path) {
+    final p = path.toNativeUtf8();
+    try {
+      return _fileListRemote(p);
+    } finally {
+      malloc.free(p);
+    }
+  }
+
+  int fileDownload(String remotePath, String localDir) {
+    final pR = remotePath.toNativeUtf8();
+    final pL = localDir.toNativeUtf8();
+    try {
+      return _fileDownload(pR, pL);
+    } finally {
+      malloc.free(pR);
+      malloc.free(pL);
+    }
+  }
+
+  int fileUpload(String localPath, String remoteDir) {
+    final pL = localPath.toNativeUtf8();
+    final pR = remoteDir.toNativeUtf8();
+    try {
+      return _fileUpload(pL, pR);
+    } finally {
+      malloc.free(pL);
+      malloc.free(pR);
+    }
+  }
+
+  int fileCancel(int transferId) => _fileCancel(transferId);
 
   int pushClipboardText(String text) {
     final pText = text.toNativeUtf8();
@@ -346,27 +448,32 @@ class RcMobileBindings {
     }
   }
 
-  DecodedVideoFrame? takeLatestFrame(int lastSeenSeq) {
+  /// Zero-copy FFI frame borrow: exposes Rust RGBA buffer directly as a typed view
+  /// without allocating an intermediate 8 MB Dart Uint8List copy.
+  /// Caller MUST call `frame.dispose()` once GPU upload finishes.
+  BorrowedVideoFrame? takeLatestFrameBorrowed(int lastSeenSeq) {
     final handlePtr = calloc<RcFrameHandle>();
-    try {
-      final res = _takeLatestFrame(lastSeenSeq, handlePtr);
-      if (res != 1) return null;
-      final ref = handlePtr.ref;
-      if (ref.dataPtr == nullptr || ref.dataLen <= 0) {
-        _freeFrame(handlePtr);
-        return null;
-      }
-      final copy = Uint8List.fromList(ref.dataPtr.asTypedList(ref.dataLen));
-      final frame = DecodedVideoFrame(
-        seq: ref.seq,
-        width: ref.width,
-        height: ref.height,
-        rgba: copy,
-      );
-      _freeFrame(handlePtr);
-      return frame;
-    } finally {
+    final res = _takeLatestFrame(lastSeenSeq, handlePtr);
+    if (res != 1) {
       calloc.free(handlePtr);
+      return null;
     }
+    final ref = handlePtr.ref;
+    if (ref.dataPtr == nullptr || ref.dataLen <= 0) {
+      _freeFrame(handlePtr);
+      calloc.free(handlePtr);
+      return null;
+    }
+    final view = ref.dataPtr.asTypedList(ref.dataLen);
+    return BorrowedVideoFrame(
+      seq: ref.seq,
+      width: ref.width,
+      height: ref.height,
+      rgbaView: view,
+      onDispose: () {
+        _freeFrame(handlePtr);
+        calloc.free(handlePtr);
+      },
+    );
   }
 }

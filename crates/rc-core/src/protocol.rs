@@ -184,6 +184,18 @@ pub struct RelayHandshakePacket {
     pub relay_token: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: u32,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoTile {
     pub x: u16,
@@ -253,11 +265,46 @@ pub enum PeerMessage {
         text: String,
     },
     SendCtrlAltDel,
+    LockScreen,
     SetQuality {
         preset: ImageQualityPreset,
     },
     SetFrameRate {
         max_fps: u8,
+    },
+    SetCursorOverlay {
+        show_dot: bool,
+    },
+    MonitorList {
+        monitors: Vec<MonitorInfo>,
+        active_index: i32,
+    },
+    SetMonitor {
+        monitor_index: i32,
+    },
+    SetAudioEnabled {
+        enabled: bool,
+    },
+    AudioFrame {
+        seq: u32,
+        sample_rate: u32,
+        channels: u16,
+        adpcm_bytes: Vec<u8>,
+    },
+    SetVideoCodec {
+        prefer_h264: bool,
+    },
+    VideoH264Frame {
+        seq: u32,
+        width: u32,
+        height: u32,
+        is_keyframe: bool,
+        annex_b: Vec<u8>,
+    },
+    CodecStatus {
+        codec_name: String,
+        capture_backend: String,
+        bitrate_kbps: u32,
     },
     LocalOwnerActive {
         active: bool,
@@ -336,6 +383,8 @@ pub enum PeerMessage {
 const BINARY_VIDEO_FRAME_TAG: u8 = 0x01;
 const BINARY_VIDEO_TILES_TAG: u8 = 0x02;
 const BINARY_FILE_CHUNK_TAG: u8 = 0x03;
+const BINARY_AUDIO_FRAME_TAG: u8 = 0x04;
+const BINARY_VIDEO_H264_TAG: u8 = 0x05;
 
 impl PeerMessage {
     /// Encodes `VideoFrame` (`0x01`) and `VideoTiles` (`0x02`) in compact binary format
@@ -393,6 +442,36 @@ impl PeerMessage {
                 out.extend_from_slice(&transfer_id.to_be_bytes());
                 out.extend_from_slice(&offset.to_be_bytes());
                 out.extend_from_slice(data);
+                Ok(out)
+            }
+            PeerMessage::AudioFrame {
+                seq,
+                sample_rate,
+                channels,
+                adpcm_bytes,
+            } => {
+                let mut out = Vec::with_capacity(11 + adpcm_bytes.len());
+                out.push(BINARY_AUDIO_FRAME_TAG);
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(&sample_rate.to_be_bytes());
+                out.extend_from_slice(&channels.to_be_bytes());
+                out.extend_from_slice(adpcm_bytes);
+                Ok(out)
+            }
+            PeerMessage::VideoH264Frame {
+                seq,
+                width,
+                height,
+                is_keyframe,
+                annex_b,
+            } => {
+                let mut out = Vec::with_capacity(14 + annex_b.len());
+                out.push(BINARY_VIDEO_H264_TAG);
+                out.extend_from_slice(&seq.to_be_bytes());
+                out.extend_from_slice(&width.to_be_bytes());
+                out.extend_from_slice(&height.to_be_bytes());
+                out.push(if *is_keyframe { 1 } else { 0 });
+                out.extend_from_slice(annex_b);
                 Ok(out)
             }
             _ => serde_json::to_vec(self),
@@ -462,6 +541,30 @@ impl PeerMessage {
                 transfer_id,
                 offset,
                 data: bytes[13..].to_vec(),
+            });
+        }
+        if bytes.len() >= 11 && bytes[0] == BINARY_AUDIO_FRAME_TAG {
+            let seq = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            let sample_rate = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+            let channels = u16::from_be_bytes([bytes[9], bytes[10]]);
+            return Some(PeerMessage::AudioFrame {
+                seq,
+                sample_rate,
+                channels,
+                adpcm_bytes: bytes[11..].to_vec(),
+            });
+        }
+        if bytes.len() >= 14 && bytes[0] == BINARY_VIDEO_H264_TAG {
+            let seq = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+            let width = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+            let height = u32::from_be_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]);
+            let is_keyframe = bytes[13] != 0;
+            return Some(PeerMessage::VideoH264Frame {
+                seq,
+                width,
+                height,
+                is_keyframe,
+                annex_b: bytes[14..].to_vec(),
             });
         }
         serde_json::from_slice::<PeerMessage>(bytes).ok()
@@ -571,6 +674,50 @@ mod tests {
                 assert_eq!(transfer_id, 99);
                 assert_eq!(offset, 65536);
                 assert_eq!(data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let audio = PeerMessage::AudioFrame {
+            seq: 7,
+            sample_rate: 24000,
+            channels: 1,
+            adpcm_bytes: vec![1, 2, 3, 4, 5, 6],
+        };
+        let audio_wire = audio.encode_wire().unwrap();
+        assert_eq!(audio_wire.len(), 11 + 6);
+        match PeerMessage::decode_wire(&audio_wire).unwrap() {
+            PeerMessage::AudioFrame {
+                seq,
+                sample_rate,
+                channels,
+                adpcm_bytes,
+            } => {
+                assert_eq!((seq, sample_rate, channels), (7, 24000, 1));
+                assert_eq!(adpcm_bytes, vec![1, 2, 3, 4, 5, 6]);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let h264 = PeerMessage::VideoH264Frame {
+            seq: 9,
+            width: 1920,
+            height: 1080,
+            is_keyframe: true,
+            annex_b: vec![0, 0, 0, 1, 0x67, 0x42],
+        };
+        let h264_wire = h264.encode_wire().unwrap();
+        assert_eq!(h264_wire.len(), 14 + 6);
+        match PeerMessage::decode_wire(&h264_wire).unwrap() {
+            PeerMessage::VideoH264Frame {
+                seq,
+                width,
+                height,
+                is_keyframe,
+                annex_b,
+            } => {
+                assert_eq!((seq, width, height, is_keyframe), (9, 1920, 1080, true));
+                assert_eq!(annex_b, vec![0, 0, 0, 1, 0x67, 0x42]);
             }
             other => panic!("unexpected variant: {other:?}"),
         }

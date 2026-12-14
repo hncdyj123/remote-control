@@ -3,17 +3,243 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ColorType, ImageEncoder};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rc_core::config::ImageQualityPreset;
 pub use rc_core::platform::{now_ms, CapturedFrame};
-use rc_core::protocol::VideoTile;
+use rc_core::protocol::{MonitorInfo, VideoTile};
+
+use crate::capture_dxgi::{draw_cursor_dot_rgb, DxgiCaptureOutcome, DxgiMonitorCapturer};
 
 static LAST_LOCAL_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PHYS_MOUSE_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static LAST_PHYS_MOUSE_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+static FULLSCREEN_WIN_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_MON_LEFT: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_MON_TOP: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_MON_WIDTH: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_MON_HEIGHT: AtomicI32 = AtomicI32::new(0);
 
 const RC_SYNTHETIC_EXTRA_INFO: usize = 0x5243_5359;
+const VK_TAB: u16 = 0x09;
+const VK_L: u16 = 0x4C;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_LMENU: u16 = 0xA4;
+const VK_RMENU: u16 = 0xA5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenSystemEvent {
+    Key { vk_code: u16, pressed: bool },
+    LockScreen,
+}
+
+type FullscreenWinKeyHandler = Arc<dyn Fn(FullscreenSystemEvent) + Send + Sync>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct WinKeyDecision {
+    swallow: bool,
+    events: Vec<FullscreenSystemEvent>,
+}
+
+#[derive(Default)]
+struct WinKeyInterceptTracker {
+    lwin_swallowed: bool,
+    rwin_swallowed: bool,
+    lwin_remote_held: bool,
+    rwin_remote_held: bool,
+    lalt_phys_held: bool,
+    ralt_phys_held: bool,
+    /// `(vk_code, remote_still_held)` for non-Win keys whose physical KEYDOWN was swallowed
+    /// while Win or Alt+Tab was captured, so their matching KEYUP is also swallowed cleanly.
+    combo_vks: Vec<(u16, bool)>,
+}
+
+impl WinKeyInterceptTracker {
+    fn on_key_event(
+        &mut self,
+        vk: u16,
+        is_down: bool,
+        is_up: bool,
+        capture_active: bool,
+    ) -> WinKeyDecision {
+        let is_win = vk == VK_LWIN || vk == VK_RWIN;
+        let is_alt = vk == VK_LMENU || vk == VK_RMENU;
+        if is_down {
+            if is_win {
+                if capture_active {
+                    let (swallowed, remote_held) = if vk == VK_LWIN {
+                        (&mut self.lwin_swallowed, &mut self.lwin_remote_held)
+                    } else {
+                        (&mut self.rwin_swallowed, &mut self.rwin_remote_held)
+                    };
+                    *swallowed = true;
+                    let already_remote = *remote_held;
+                    *remote_held = true;
+                    return WinKeyDecision {
+                        swallow: true,
+                        events: if already_remote {
+                            Vec::new()
+                        } else {
+                            vec![FullscreenSystemEvent::Key {
+                                vk_code: vk,
+                                pressed: true,
+                            }]
+                        },
+                    };
+                }
+            } else if (self.lwin_remote_held || self.rwin_remote_held) && capture_active {
+                // Dedicated Win+L handler: triggers PeerMessage::LockScreen on remote PC
+                // while keeping local PC unlocked and preventing stuck Win keys.
+                if vk == VK_L {
+                    if !self.combo_vks.iter().any(|(k, _)| *k == VK_L) {
+                        self.combo_vks.push((VK_L, false));
+                    }
+                    let mut events = Vec::new();
+                    if self.rwin_remote_held {
+                        self.rwin_remote_held = false;
+                        events.push(FullscreenSystemEvent::Key {
+                            vk_code: VK_RWIN,
+                            pressed: false,
+                        });
+                    }
+                    if self.lwin_remote_held {
+                        self.lwin_remote_held = false;
+                        events.push(FullscreenSystemEvent::Key {
+                            vk_code: VK_LWIN,
+                            pressed: false,
+                        });
+                    }
+                    events.push(FullscreenSystemEvent::LockScreen);
+                    return WinKeyDecision {
+                        swallow: true,
+                        events,
+                    };
+                }
+                if let Some((_, remote_held)) =
+                    self.combo_vks.iter_mut().find(|(k, _)| *k == vk)
+                {
+                    *remote_held = true;
+                } else {
+                    self.combo_vks.push((vk, true));
+                }
+                return WinKeyDecision {
+                    swallow: true,
+                    events: vec![FullscreenSystemEvent::Key {
+                        vk_code: vk,
+                        pressed: true,
+                    }],
+                };
+            } else if is_alt {
+                if vk == VK_LMENU {
+                    self.lalt_phys_held = true;
+                } else {
+                    self.ralt_phys_held = true;
+                }
+            } else if vk == VK_TAB && (self.lalt_phys_held || self.ralt_phys_held) && capture_active
+            {
+                // Intercept Alt+Tab in fullscreen so remote PC switches windows instead of local OS
+                if let Some((_, remote_held)) =
+                    self.combo_vks.iter_mut().find(|(k, _)| *k == VK_TAB)
+                {
+                    *remote_held = true;
+                } else {
+                    self.combo_vks.push((VK_TAB, true));
+                }
+                return WinKeyDecision {
+                    swallow: true,
+                    events: vec![FullscreenSystemEvent::Key {
+                        vk_code: VK_TAB,
+                        pressed: true,
+                    }],
+                };
+            }
+        } else if is_up {
+            if is_alt {
+                if vk == VK_LMENU {
+                    self.lalt_phys_held = false;
+                } else {
+                    self.ralt_phys_held = false;
+                }
+            }
+            if is_win {
+                let (swallowed, remote_held) = if vk == VK_LWIN {
+                    (&mut self.lwin_swallowed, &mut self.lwin_remote_held)
+                } else {
+                    (&mut self.rwin_swallowed, &mut self.rwin_remote_held)
+                };
+                if *swallowed {
+                    *swallowed = false;
+                    let emit_up = *remote_held;
+                    *remote_held = false;
+                    return WinKeyDecision {
+                        swallow: true,
+                        events: if emit_up {
+                            vec![FullscreenSystemEvent::Key {
+                                vk_code: vk,
+                                pressed: false,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                    };
+                }
+            } else if let Some(pos) = self.combo_vks.iter().position(|(k, _)| *k == vk) {
+                let (_, remote_held) = self.combo_vks.remove(pos);
+                return WinKeyDecision {
+                    swallow: true,
+                    events: if remote_held {
+                        vec![FullscreenSystemEvent::Key {
+                            vk_code: vk,
+                            pressed: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                };
+            }
+        }
+
+        WinKeyDecision {
+            swallow: false,
+            events: Vec::new(),
+        }
+    }
+
+    fn release_all_remote(&mut self) -> Vec<u16> {
+        let mut released = Vec::new();
+        for (vk, remote_held) in self.combo_vks.iter_mut().rev() {
+            if *remote_held {
+                *remote_held = false;
+                released.push(*vk);
+            }
+        }
+        if self.rwin_remote_held {
+            self.rwin_remote_held = false;
+            released.push(VK_RWIN);
+        }
+        if self.lwin_remote_held {
+            self.lwin_remote_held = false;
+            released.push(VK_LWIN);
+        }
+        self.lalt_phys_held = false;
+        self.ralt_phys_held = false;
+        released
+    }
+}
+
+#[derive(Default)]
+struct WinKeyInterceptState {
+    handler: Option<FullscreenWinKeyHandler>,
+    tracker: WinKeyInterceptTracker,
+}
+
+static WIN_INTERCEPT_STATE: OnceLock<Mutex<WinKeyInterceptState>> = OnceLock::new();
+
+fn win_intercept_state() -> &'static Mutex<WinKeyInterceptState> {
+    WIN_INTERCEPT_STATE.get_or_init(|| Mutex::new(WinKeyInterceptState::default()))
+}
 
 #[cfg(windows)]
 mod imp {
@@ -23,13 +249,15 @@ mod imp {
     use std::sync::Once;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+        GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
     };
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -38,15 +266,17 @@ mod imp {
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-        GetSystemMetrics, GetWindowRect, GetWindowTextW, SetWindowsHookExW, SystemParametersInfoW,
-        TranslateMessage, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED,
-        LLMHF_LOWER_IL_INJECTED, MSLLHOOKSTRUCT, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        SetWindowsHookExW, SystemParametersInfoW, TranslateMessage, KBDLLHOOKSTRUCT,
+        LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED,
+        MSLLHOOKSTRUCT, MSG, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETWORKAREA, WH_KEYBOARD_LL, WH_MOUSE_LL,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -68,6 +298,99 @@ mod imp {
             let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
             (w, h)
         }
+    }
+
+    pub fn virtual_screen_rect() -> (i32, i32, u32, u32) {
+        unsafe {
+            let l = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let t = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+            (l, t, w, h)
+        }
+    }
+
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        unsafe extern "system" fn enum_proc(
+            hmon: HMONITOR,
+            _hdc: HDC,
+            _rect: *mut RECT,
+            lparam: LPARAM,
+        ) -> i32 {
+            let out = &mut *(lparam as *mut Vec<(RECT, bool)>);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                rcMonitor: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                rcWork: RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                },
+                dwFlags: 0,
+            };
+            if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                let is_primary = (mi.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+                out.push((mi.rcMonitor, is_primary));
+            }
+            1
+        }
+
+        let mut raw: Vec<(RECT, bool)> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(enum_proc),
+                (&mut raw as *mut Vec<(RECT, bool)>) as LPARAM,
+            );
+        }
+        if raw.is_empty() {
+            let (w, h) = screen_dimensions();
+            return vec![MonitorInfo {
+                index: 0,
+                name: "主显示器 1".to_string(),
+                left: 0,
+                top: 0,
+                width: w,
+                height: h,
+                is_primary: true,
+            }];
+        }
+        // Sort primary monitor first, then left-to-right
+        raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.left.cmp(&b.0.left)));
+        raw.into_iter()
+            .enumerate()
+            .map(|(idx, (rc, is_primary))| {
+                let w = (rc.right - rc.left).max(1) as u32;
+                let h = (rc.bottom - rc.top).max(1) as u32;
+                MonitorInfo {
+                    index: idx as u32,
+                    name: if is_primary {
+                        format!("主显示器 {}", idx + 1)
+                    } else {
+                        format!("显示器 {}", idx + 1)
+                    },
+                    left: rc.left,
+                    top: rc.top,
+                    width: w,
+                    height: h,
+                    is_primary,
+                }
+            })
+            .collect()
+    }
+
+    pub fn set_active_monitor_rect(left: i32, top: i32, width: u32, height: u32) {
+        ACTIVE_MON_LEFT.store(left, Ordering::Release);
+        ACTIVE_MON_TOP.store(top, Ordering::Release);
+        ACTIVE_MON_WIDTH.store(width as i32, Ordering::Release);
+        ACTIVE_MON_HEIGHT.store(height as i32, Ordering::Release);
     }
 
     #[link(name = "user32")]
@@ -184,6 +507,11 @@ mod imp {
             if hwnd.is_null() {
                 return false;
             }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return false;
+            }
             let mut buf = [0u16; 128];
             let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
             if len <= 0 {
@@ -234,9 +562,37 @@ mod imp {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
             let is_injected = (info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
                 || info.dwExtraInfo == RC_SYNTHETIC_EXTRA_INFO;
-            if !is_injected && !is_foreground_local_viewer() {
+            if !is_injected {
                 let msg = wparam as u32;
-                if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                let viewer_fg = is_foreground_local_viewer();
+                let capture_active =
+                    FULLSCREEN_WIN_CAPTURE_ENABLED.load(Ordering::Acquire) && viewer_fg;
+
+                let (decision, handler_opt) = {
+                    let mut st = win_intercept_state().lock().unwrap();
+                    let decision = st
+                        .tracker
+                        .on_key_event(info.vkCode as u16, is_down, is_up, capture_active);
+                    let h = if !decision.events.is_empty() {
+                        st.handler.clone()
+                    } else {
+                        None
+                    };
+                    (decision, h)
+                };
+
+                if let Some(handler) = handler_opt {
+                    for ev in decision.events {
+                        handler(ev);
+                    }
+                }
+                if decision.swallow {
+                    return 1;
+                }
+
+                if !viewer_fg && is_down {
                     LAST_LOCAL_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
                 }
             }
@@ -277,11 +633,70 @@ mod imp {
         last_ms > 0 && now_ms().saturating_sub(last_ms) < hold_ms
     }
 
+    pub fn set_fullscreen_win_key_handler<F>(handler: F)
+    where
+        F: Fn(FullscreenSystemEvent) + Send + Sync + 'static,
+    {
+        let mut st = win_intercept_state().lock().unwrap();
+        st.handler = Some(Arc::new(handler));
+    }
+
+    pub fn release_intercepted_win_keys() {
+        let (released, handler_opt) = {
+            let mut st = win_intercept_state().lock().unwrap();
+            let released = st.tracker.release_all_remote();
+            let h = if released.is_empty() {
+                None
+            } else {
+                st.handler.clone()
+            };
+            (released, h)
+        };
+        if let Some(handler) = handler_opt {
+            for vk in released {
+                handler(FullscreenSystemEvent::Key {
+                    vk_code: vk,
+                    pressed: false,
+                });
+            }
+        }
+    }
+
+    pub fn set_fullscreen_win_key_capture(enabled: bool) {
+        let prev = FULLSCREEN_WIN_CAPTURE_ENABLED.swap(enabled, Ordering::AcqRel);
+        if enabled {
+            ensure_local_input_hooks_started();
+        } else if prev {
+            release_intercepted_win_keys();
+        }
+    }
+
     pub fn apply_pointer_move_direct(norm_x: f32, norm_y: f32) {
         let clamped_x = norm_x.clamp(0.0, 1.0);
         let clamped_y = norm_y.clamp(0.0, 1.0);
-        let abs_x = (clamped_x * 65535.0).round() as i32;
-        let abs_y = (clamped_y * 65535.0).round() as i32;
+
+        let mon_w = ACTIVE_MON_WIDTH.load(Ordering::Acquire);
+        let mon_h = ACTIVE_MON_HEIGHT.load(Ordering::Acquire);
+        let (abs_x, abs_y, flags) = if mon_w > 0 && mon_h > 0 {
+            let mon_l = ACTIVE_MON_LEFT.load(Ordering::Acquire);
+            let mon_t = ACTIVE_MON_TOP.load(Ordering::Acquire);
+            let (vl, vt, vw, vh) = virtual_screen_rect();
+            let target_px = mon_l as f64 + (clamped_x as f64) * (mon_w.saturating_sub(1) as f64);
+            let target_py = mon_t as f64 + (clamped_y as f64) * (mon_h.saturating_sub(1) as f64);
+            let vnx = ((target_px - vl as f64) / (vw.saturating_sub(1).max(1) as f64)).clamp(0.0, 1.0);
+            let vny = ((target_py - vt as f64) / (vh.saturating_sub(1).max(1) as f64)).clamp(0.0, 1.0);
+            (
+                (vnx * 65535.0).round() as i32,
+                (vny * 65535.0).round() as i32,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )
+        } else {
+            (
+                (clamped_x * 65535.0).round() as i32,
+                (clamped_y * 65535.0).round() as i32,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+            )
+        };
 
         unsafe {
             let input = INPUT {
@@ -291,7 +706,7 @@ mod imp {
                         dx: abs_x,
                         dy: abs_y,
                         mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                        dwFlags: flags,
                         time: 0,
                         dwExtraInfo: RC_SYNTHETIC_EXTRA_INFO,
                     },
@@ -433,8 +848,21 @@ mod imp {
     }
 
     pub fn capture_screen_rgb_direct(max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        let (src_w, src_h) = screen_dimensions();
+        capture_screen_rgb_rect_direct(0, 0, src_w, src_h, max_width, true)
+    }
+
+    pub fn capture_screen_rgb_rect_direct(
+        src_left: i32,
+        src_top: i32,
+        src_w: u32,
+        src_h: u32,
+        max_width: u32,
+        show_cursor_dot: bool,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let src_w = src_w.max(1);
+        let src_h = src_h.max(1);
         unsafe {
-            let (src_w, src_h) = screen_dimensions();
             let hdc_screen = GetDC(std::ptr::null_mut());
             if hdc_screen.is_null() {
                 return Err("获取屏幕 DC 失败".to_string());
@@ -485,8 +913,8 @@ mod imp {
                 src_w as i32,
                 src_h as i32,
                 hdc_screen,
-                0,
-                0,
+                src_left,
+                src_top,
                 SRCCOPY | CAPTUREBLT,
             );
 
@@ -530,30 +958,18 @@ mod imp {
                     }
                 }
 
-                // Draw remote cursor dot so controller sees controlled cursor position clearly
-                if cursor_pt.x >= 0 && cursor_pt.y >= 0 {
-                    let cx = ((cursor_pt.x as u64 * dst_w as u64) / src_w.max(1) as u64) as i32;
-                    let cy = ((cursor_pt.y as u64 * dst_h as u64) / src_h.max(1) as u64) as i32;
-                    for dy in -4..=4i32 {
-                        for dx in -4..=4i32 {
-                            let dist2 = dx * dx + dy * dy;
-                            if dist2 <= 16 {
-                                let px = cx + dx;
-                                let py = cy + dy;
-                                if px >= 0 && py >= 0 && (px as u32) < dst_w && (py as u32) < dst_h {
-                                    let idx = ((py as usize) * (dst_w as usize) + (px as usize)) * 3;
-                                    if dist2 >= 9 {
-                                        rgb[idx] = 255;
-                                        rgb[idx + 1] = 255;
-                                        rgb[idx + 2] = 255;
-                                    } else {
-                                        rgb[idx] = 255;
-                                        rgb[idx + 1] = 75;
-                                        rgb[idx + 2] = 50;
-                                    }
-                                }
-                            }
-                        }
+                // Draw remote cursor dot only when enabled (hidden on mobile trackpad mode to avoid dual cursors)
+                if show_cursor_dot {
+                    let rel_x = cursor_pt.x - src_left;
+                    let rel_y = cursor_pt.y - src_top;
+                    if rel_x >= 0
+                        && rel_y >= 0
+                        && (rel_x as u32) < src_w
+                        && (rel_y as u32) < src_h
+                    {
+                        let cx = ((rel_x as u64 * dst_w as u64) / src_w.max(1) as u64) as i32;
+                        let cy = ((rel_y as u64 * dst_h as u64) / src_h.max(1) as u64) as i32;
+                        draw_cursor_dot_rgb(&mut rgb, dst_w, dst_h, cx, cy);
                     }
                 }
 
@@ -577,6 +993,21 @@ mod imp {
     pub fn screen_dimensions() -> (u32, u32) {
         (1920, 1080)
     }
+    pub fn virtual_screen_rect() -> (i32, i32, u32, u32) {
+        (0, 0, 1920, 1080)
+    }
+    pub fn list_monitors() -> Vec<MonitorInfo> {
+        vec![MonitorInfo {
+            index: 0,
+            name: "主显示器 1".to_string(),
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }]
+    }
+    pub fn set_active_monitor_rect(_left: i32, _top: i32, _width: u32, _height: u32) {}
     pub fn desktop_work_area() -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1032)
     }
@@ -589,12 +1020,29 @@ mod imp {
     pub fn poll_local_user_activity(_hold_ms: u64) -> bool {
         false
     }
+    pub fn set_fullscreen_win_key_handler<F>(_handler: F)
+    where
+        F: Fn(FullscreenSystemEvent) + Send + Sync + 'static,
+    {
+    }
+    pub fn release_intercepted_win_keys() {}
+    pub fn set_fullscreen_win_key_capture(_enabled: bool) {}
     pub fn apply_pointer_move_direct(_norm_x: f32, _norm_y: f32) {}
     pub fn apply_pointer_button_direct(_norm_x: f32, _norm_y: f32, _button: u8, _pressed: bool) {}
     pub fn apply_pointer_wheel_direct(_delta_y: i32) {}
     pub fn apply_key_action_direct(_vk_code: u16, _pressed: bool) {}
     pub fn apply_text_input_direct(_text: &str) {}
     pub fn capture_screen_rgb_direct(_max_width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+        Err("当前仅实现 Windows 桌面采集".to_string())
+    }
+    pub fn capture_screen_rgb_rect_direct(
+        _src_left: i32,
+        _src_top: i32,
+        _src_w: u32,
+        _src_h: u32,
+        _max_width: u32,
+        _show_cursor_dot: bool,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
         Err("当前仅实现 Windows 桌面采集".to_string())
     }
     pub fn lock_workstation() -> Result<(), String> {
@@ -605,8 +1053,10 @@ mod imp {
 pub use imp::{
     apply_key_action_direct, apply_pointer_button_direct, apply_pointer_move_direct,
     apply_pointer_wheel_direct, apply_text_input_direct, capture_screen_rgb_direct,
-    get_autostart_enabled, init_dpi_awareness, lock_workstation, poll_local_user_activity,
-    screen_dimensions, set_autostart_enabled,
+    capture_screen_rgb_rect_direct, get_autostart_enabled, init_dpi_awareness, list_monitors,
+    lock_workstation, poll_local_user_activity, release_intercepted_win_keys, screen_dimensions,
+    set_active_monitor_rect, set_autostart_enabled, set_fullscreen_win_key_capture,
+    set_fullscreen_win_key_handler, virtual_screen_rect,
 };
 
 /// Captures the active desktop (delegating to the LocalSystem Winlogon agent when running,
@@ -659,6 +1109,13 @@ pub struct FrameCapturePipeline {
     prev_h: u32,
     prev_tile_hashes: Vec<u64>,
     unchanged_streak: u32,
+    monitor_index: i32,
+    show_cursor_dot: bool,
+    prefer_h264: bool,
+    quality_penalty: u8,
+    dxgi: Option<DxgiMonitorCapturer>,
+    dxgi_cooldown_ticks: u8,
+    active_backend: &'static str,
 }
 
 impl FrameCapturePipeline {
@@ -668,7 +1125,39 @@ impl FrameCapturePipeline {
             prev_h: 0,
             prev_tile_hashes: Vec::new(),
             unchanged_streak: 0,
+            monitor_index: 0,
+            show_cursor_dot: true,
+            prefer_h264: false,
+            quality_penalty: 0,
+            dxgi: None,
+            dxgi_cooldown_ticks: 0,
+            active_backend: "DXGI",
         }
+    }
+
+    pub fn set_monitor(&mut self, monitor_index: i32) {
+        if self.monitor_index != monitor_index {
+            self.monitor_index = monitor_index;
+            self.dxgi = None;
+            self.dxgi_cooldown_ticks = 0;
+            self.prev_tile_hashes.clear();
+        }
+    }
+
+    pub fn set_cursor_overlay(&mut self, show_dot: bool) {
+        self.show_cursor_dot = show_dot;
+    }
+
+    pub fn set_prefer_h264(&mut self, prefer: bool) {
+        self.prefer_h264 = prefer;
+    }
+
+    pub fn set_quality_penalty(&mut self, penalty: u8) {
+        self.quality_penalty = penalty.min(25);
+    }
+
+    pub fn backend_info(&self) -> (&'static str, &'static str) {
+        (self.active_backend, "Tile-JPEG")
     }
 
     fn hash_tile(rgb: &[u8], frame_w: u32, x0: u32, y0: u32, tw: u32, th: u32) -> u64 {
@@ -708,15 +1197,93 @@ impl FrameCapturePipeline {
         Ok(jpeg_buf)
     }
 
-    /// Captures the screen and emits either a full keyframe (`CapturedFrame::Full`) or
-    /// compact row-merged dirty tiles (`CapturedFrame::Tiles`). Returns `Ok(None)` when static.
+    /// Captures the screen (DXGI Desktop Duplication first for single-monitor low-CPU capture,
+    /// with seamless fallback to multi-monitor GDI / Winlogon agent) and emits either a full keyframe
+    /// (`CapturedFrame::Full`) or compact row-merged dirty tiles (`CapturedFrame::Tiles`).
     pub fn capture_frame(
         &mut self,
         preset: ImageQualityPreset,
         force_keyframe: bool,
     ) -> Result<Option<CapturedFrame>, String> {
-        let (w, h, rgb) = capture_screen_rgb(preset.max_width())?;
-        self.encode_rgb_frame(w, h, &rgb, preset.jpeg_quality(), force_keyframe)
+        let max_w = preset.max_width();
+        let eff_quality = preset.jpeg_quality().saturating_sub(self.quality_penalty).max(38);
+
+        // 1. Try DXGI Desktop Duplication for single-monitor capture (fast GPU staging, 0 CPU when idle)
+        if self.monitor_index >= 0 && self.dxgi_cooldown_ticks == 0 {
+            let monitors = list_monitors();
+            if let Some(mon) = monitors
+                .iter()
+                .find(|m| m.index as i32 == self.monitor_index)
+                .or_else(|| monitors.first())
+            {
+                let need_new = self
+                    .dxgi
+                    .as_ref()
+                    .map(|d| !d.matches_rect(mon.left, mon.top, mon.width, mon.height))
+                    .unwrap_or(true);
+                if need_new {
+                    match DxgiMonitorCapturer::new_for_rect(mon.left, mon.top, mon.width, mon.height) {
+                        Ok(cap) => {
+                            self.dxgi = Some(cap);
+                        }
+                        Err(_) => {
+                            self.dxgi = None;
+                            self.dxgi_cooldown_ticks = 60;
+                        }
+                    }
+                }
+                if let Some(cap) = self.dxgi.as_mut() {
+                    let timeout = if force_keyframe { 16 } else { 0 };
+                    match cap.capture_rgb(max_w, self.show_cursor_dot, timeout) {
+                        Ok(DxgiCaptureOutcome::Frame { width, height, rgb }) => {
+                            self.active_backend = "DXGI";
+                            return self.encode_rgb_frame(width, height, &rgb, eff_quality, force_keyframe);
+                        }
+                        Ok(DxgiCaptureOutcome::Unchanged) => {
+                            self.active_backend = "DXGI";
+                            if !force_keyframe {
+                                return Ok(None);
+                            }
+                            // Force keyframe requested while DXGI had no new desktop dirty frame:
+                            // fall through once to GDI to grab an immediate keyframe.
+                        }
+                        Err(_) => {
+                            self.dxgi = None;
+                            self.dxgi_cooldown_ticks = 45;
+                        }
+                    }
+                }
+            }
+        } else if self.dxgi_cooldown_ticks > 0 {
+            self.dxgi_cooldown_ticks = self.dxgi_cooldown_ticks.saturating_sub(1);
+        }
+
+        // 2. Fallback: Multi-monitor / combined virtual desktop GDI (or Winlogon agent for primary)
+        self.active_backend = "GDI";
+        let (w, h, rgb) = if self.monitor_index < 0 {
+            let (vl, vt, vw, vh) = virtual_screen_rect();
+            capture_screen_rgb_rect_direct(vl, vt, vw, vh, max_w, self.show_cursor_dot)?
+        } else if self.monitor_index > 0 {
+            let monitors = list_monitors();
+            if let Some(mon) = monitors.iter().find(|m| m.index as i32 == self.monitor_index) {
+                capture_screen_rgb_rect_direct(
+                    mon.left,
+                    mon.top,
+                    mon.width,
+                    mon.height,
+                    max_w,
+                    self.show_cursor_dot,
+                )?
+            } else {
+                capture_screen_rgb(max_w)?
+            }
+        } else if !self.show_cursor_dot {
+            let (sw, sh) = screen_dimensions();
+            capture_screen_rgb_rect_direct(0, 0, sw, sh, max_w, false)?
+        } else {
+            capture_screen_rgb(max_w)?
+        };
+        self.encode_rgb_frame(w, h, &rgb, eff_quality, force_keyframe)
     }
 
     pub fn encode_rgb_frame(
@@ -1121,5 +1688,184 @@ mod tests {
             }
             other => panic!("expected merged Tiles, got {:?}", other.is_some()),
         }
+    }
+
+    #[test]
+    fn win_key_intercept_tracker_handles_combos_and_focus_loss() {
+        let mut tracker = WinKeyInterceptTracker::default();
+
+        // 1. Windowed mode (capture_active = false): Win passes through to local OS
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, true, false, false),
+            WinKeyDecision {
+                swallow: false,
+                events: vec![]
+            }
+        );
+
+        // 2. Fullscreen mode: Win+Shift+S intercepted in order; repeat Win does not re-emit down
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, true, false, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: VK_LWIN,
+                    pressed: true
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, true, false, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(0xA0, true, false, true), // LShift
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: 0xA0,
+                    pressed: true
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(0x53, true, false, true), // S
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: 0x53,
+                    pressed: true
+                }]
+            }
+        );
+
+        // Release Win BEFORE releasing S and Shift -> all matching keyups still swallowed & forwarded
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: VK_LWIN,
+                    pressed: false
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(0x53, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: 0x53,
+                    pressed: false
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(0xA0, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: 0xA0,
+                    pressed: false
+                }]
+            }
+        );
+
+        // 3. Win+L in fullscreen -> releases LWin and emits LockScreen without locking local OS
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, true, false, true).swallow,
+            true
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_L, true, false, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![
+                    FullscreenSystemEvent::Key {
+                        vk_code: VK_LWIN,
+                        pressed: false
+                    },
+                    FullscreenSystemEvent::LockScreen
+                ]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_L, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![]
+            }
+        );
+
+        // 4. Alt+Tab in fullscreen -> Tab swallowed & forwarded while Alt stays tracked cleanly
+        assert_eq!(
+            tracker.on_key_event(VK_LMENU, true, false, true),
+            WinKeyDecision {
+                swallow: false,
+                events: vec![]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_TAB, true, false, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: VK_TAB,
+                    pressed: true
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_TAB, false, true, true),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![FullscreenSystemEvent::Key {
+                    vk_code: VK_TAB,
+                    pressed: false
+                }]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_LMENU, false, true, true),
+            WinKeyDecision {
+                swallow: false,
+                events: vec![]
+            }
+        );
+
+        // 5. Focus loss while Win+D held: releases remote keys cleanly and still swallows physical keyups
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, true, false, true).swallow,
+            true
+        );
+        assert_eq!(
+            tracker.on_key_event(0x44, true, false, true).swallow,
+            true
+        );
+        assert_eq!(tracker.release_all_remote(), vec![0x44, VK_LWIN]);
+        assert_eq!(
+            tracker.on_key_event(0x44, false, true, false),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![]
+            }
+        );
+        assert_eq!(
+            tracker.on_key_event(VK_LWIN, false, true, false),
+            WinKeyDecision {
+                swallow: true,
+                events: vec![]
+            }
+        );
     }
 }

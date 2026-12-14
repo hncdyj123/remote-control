@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::ImageQualityPreset;
-use crate::protocol::VideoTile;
+use crate::protocol::{MonitorInfo, VideoTile};
 
 /// Current UNIX epoch timestamp in milliseconds.
 pub fn now_ms() -> u64 {
@@ -33,6 +33,17 @@ pub enum CapturedFrame {
         frame_height: u32,
         tiles: Vec<VideoTile>,
     },
+    H264 {
+        width: u32,
+        height: u32,
+        is_keyframe: bool,
+        annex_b: Vec<u8>,
+    },
+}
+
+/// Optional system loopback audio capturer producing 24 kHz mono 16-bit PCM chunks.
+pub trait AudioCapturer: Send {
+    fn poll_pcm_chunk(&mut self) -> Option<Vec<i16>>;
 }
 
 /// Capturer instance created per incoming remote-control host session.
@@ -42,6 +53,20 @@ pub trait FrameCapturer: Send {
         preset: ImageQualityPreset,
         force_keyframe: bool,
     ) -> Result<Option<CapturedFrame>, String>;
+
+    fn set_monitor(&mut self, _monitor_index: i32) {}
+
+    fn set_cursor_overlay(&mut self, _show_dot: bool) {}
+
+    fn set_prefer_h264(&mut self, _prefer: bool) {}
+
+    /// Adaptive quality penalty under network congestion (0 = full quality, up to 25 = compressed).
+    fn set_quality_penalty(&mut self, _penalty: u8) {}
+
+    /// Returns `(capture_backend, codec_name)` e.g. `("DXGI", "H.264")` or `("DXGI", "Tile-JPEG")`.
+    fn backend_info(&self) -> (&'static str, &'static str) {
+        ("GDI", "Tile-JPEG")
+    }
 }
 
 /// Platform abstraction for host-side screen capture and input injection.
@@ -51,7 +76,26 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn os_name(&self) -> String;
     fn supports_incoming_host(&self) -> bool;
     fn screen_dimensions(&self) -> (u32, u32);
+    fn list_monitors(&self) -> Vec<MonitorInfo> {
+        let (w, h) = self.screen_dimensions();
+        if w == 0 || h == 0 {
+            return Vec::new();
+        }
+        vec![MonitorInfo {
+            index: 0,
+            name: "主显示器 1".to_string(),
+            left: 0,
+            top: 0,
+            width: w,
+            height: h,
+            is_primary: true,
+        }]
+    }
+    fn set_active_monitor_rect(&self, _left: i32, _top: i32, _width: u32, _height: u32) {}
     fn create_capturer(&self) -> Box<dyn FrameCapturer>;
+    fn create_audio_capturer(&self) -> Option<Box<dyn AudioCapturer>> {
+        None
+    }
     fn poll_local_user_activity(&self, hold_ms: u64) -> bool;
     fn apply_pointer_move(&self, norm_x: f32, norm_y: f32);
     fn apply_pointer_button(&self, norm_x: f32, norm_y: f32, button: u8, pressed: bool);

@@ -27,6 +27,9 @@ client-mobile/ios/Runner/rc_mobile_ffi.h
 AGENTS.md
 CLAUDE.md
 
+# Local UI prototypes
+prototypes/
+
 # Runtime data & secrets
 **/store.json
 

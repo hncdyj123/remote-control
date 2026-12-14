@@ -2813,7 +2813,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rc-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "clap",
@@ -2829,12 +2829,13 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.58.0",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "rc-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -2854,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "rc-mobile-ffi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rc-core",
  "serde",

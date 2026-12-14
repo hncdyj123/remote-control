@@ -17,9 +17,12 @@ use rc_core::file_transfer::{
     TransferStatus,
 };
 use rc_core::net::{AccountDeviceItem, LinkMode, SharedAppState, UiCommand};
-use rc_core::protocol::{PeerMessage, RemoteFileEntry};
+use rc_core::protocol::{MonitorInfo, PeerMessage, RemoteFileEntry};
+use crate::audio_win::WaveOutAudioPlayer;
 use crate::desktop_win::{
-    egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba, set_autostart_enabled,
+    egui_key_to_win_vk, get_autostart_enabled, load_windows_shell_icon_rgba,
+    release_intercepted_win_keys, set_autostart_enabled, set_fullscreen_win_key_capture,
+    set_fullscreen_win_key_handler, FullscreenSystemEvent,
 };
 use crate::tray_win::{
     apply_windows_dark_mode, apply_windows_fluent_frame, find_current_thread_main_hwnd,
@@ -192,7 +195,6 @@ pub struct RemoteControlApp {
     server_host_edit: String,
     http_port_edit: String,
     signal_port_edit: String,
-    relay_port_edit: String,
     p2p_timeout_edit: u64,
     login_user_edit: String,
     login_pass_edit: String,
@@ -203,8 +205,10 @@ pub struct RemoteControlApp {
     viewer_fs_toolbar_expanded: bool,
     viewer_fs_toolbar_leave_at: Option<Instant>,
     viewer_fs_fill_screen: bool,
+    viewer_fs_sys_keys_enabled: bool,
     viewer_mods: (bool, bool, bool),
     viewer_p2p_max_fps: u8,
+    audio_player: WaveOutAudioPlayer,
     fm_window_open: bool,
     fm_local_path: String,
     fm_local_entries: Vec<RemoteFileEntry>,
@@ -225,12 +229,23 @@ impl RemoteControlApp {
         launched_by_autostart: bool,
     ) -> Self {
         configure_windows_fonts(&cc.egui_ctx);
+        let win_key_tx = cmd_tx.clone();
+        set_fullscreen_win_key_handler(move |ev| match ev {
+            FullscreenSystemEvent::Key { vk_code, pressed } => {
+                let _ = win_key_tx.send(UiCommand::SendViewerMsg(PeerMessage::KeyAction {
+                    vk_code,
+                    pressed,
+                }));
+            }
+            FullscreenSystemEvent::LockScreen => {
+                let _ = win_key_tx.send(UiCommand::SendViewerMsg(PeerMessage::LockScreen));
+            }
+        });
 
         let (
             server_host,
             http_port,
             signal_port,
-            relay_port,
             p2p_timeout,
             auth_username,
             my_id_fmt,
@@ -252,7 +267,6 @@ impl RemoteControlApp {
                 st.config.server_host.clone(),
                 st.config.http_port.to_string(),
                 st.config.signal_port.to_string(),
-                st.config.relay_port.to_string(),
                 st.config.p2p_timeout_ms,
                 st.config.auth_username.clone(),
                 fmt_id,
@@ -321,7 +335,6 @@ impl RemoteControlApp {
             server_host_edit: server_host,
             http_port_edit: http_port,
             signal_port_edit: signal_port,
-            relay_port_edit: relay_port,
             p2p_timeout_edit: p2p_timeout,
             login_user_edit: auth_username,
             login_pass_edit: String::new(),
@@ -331,8 +344,10 @@ impl RemoteControlApp {
             viewer_fs_toolbar_expanded: false,
             viewer_fs_toolbar_leave_at: None,
             viewer_fs_fill_screen: true,
+            viewer_fs_sys_keys_enabled: true,
             viewer_mods: (false, false, false),
             viewer_p2p_max_fps: 60,
+            audio_player: WaveOutAudioPlayer::new(),
             fm_window_open: false,
             fm_local_path: default_download_dir().to_string_lossy().to_string(),
             fm_local_entries: Vec::new(),
@@ -623,6 +638,8 @@ impl eframe::App for RemoteControlApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        set_fullscreen_win_key_capture(false);
+        self.audio_player.stop();
         self.tray.shutdown();
     }
 }
@@ -3438,15 +3455,24 @@ impl RemoteControlApp {
     fn render_remote_viewer_viewport(&mut self, ctx: &Context) {
         let viewer_snap = {
             let mut st = self.shared.lock().unwrap();
+            let quality_preset = st.config.quality_preset;
             let Some(v) = &mut st.viewer else {
                 self.viewer_texture = None;
                 self.viewer_fullscreen = false;
+                set_fullscreen_win_key_capture(false);
+                self.audio_player.stop();
                 self.viewer_fs_toolbar_pinned = false;
                 self.viewer_fs_toolbar_expanded = false;
                 self.viewer_fs_toolbar_leave_at = None;
                 self.viewer_mods = (false, false, false);
                 self.viewer_p2p_max_fps = 60;
                 return;
+            };
+            let audio_chunks: Vec<Vec<i16>> = if v.audio_enabled {
+                v.audio_pcm_queue.drain(..).collect()
+            } else {
+                v.audio_pcm_queue.clear();
+                Vec::new()
             };
             let new_frame = if let Some((seq, _)) = &v.latest_frame {
                 let cur_cached = self.viewer_texture.as_ref().map(|(s, _)| *s).unwrap_or(0);
@@ -3468,8 +3494,17 @@ impl RemoteControlApp {
                 v.remote_height,
                 v.peer_local_owner_busy,
                 v.status_text.clone(),
-                st.config.quality_preset,
+                quality_preset,
                 new_frame,
+                v.monitors.clone(),
+                v.active_monitor,
+                v.audio_enabled,
+                audio_chunks,
+                v.capture_backend.clone(),
+                v.bitrate_kbps,
+                v.reconnecting,
+                v.reconnect_attempt,
+                v.reconnect_max_attempts,
             )
         };
 
@@ -3485,7 +3520,24 @@ impl RemoteControlApp {
             status_text,
             cur_preset,
             new_frame,
+            monitors,
+            active_monitor,
+            audio_enabled,
+            audio_chunks,
+            capture_backend,
+            bitrate_kbps,
+            reconnecting,
+            reconnect_attempt,
+            reconnect_max_attempts,
         ) = viewer_snap;
+
+        if audio_enabled {
+            for chunk in audio_chunks {
+                self.audio_player.push_pcm(chunk);
+            }
+        } else {
+            self.audio_player.stop();
+        }
 
         if let Some((seq, decoded_frame)) = new_frame {
             let color_img = egui::ColorImage::from_rgba_unmultiplied(
@@ -3577,8 +3629,13 @@ impl RemoteControlApp {
                             fps,
                             rem_w,
                             rem_h,
+                            &capture_backend,
+                            bitrate_kbps,
                             owner_busy,
                             cur_preset,
+                            &monitors,
+                            active_monitor,
+                            audio_enabled,
                             &cmd_tx,
                             &mut toggle_fullscreen,
                             &mut close_viewer,
@@ -3629,8 +3686,13 @@ impl RemoteControlApp {
                                         fps,
                                         rem_w,
                                         rem_h,
+                                        &capture_backend,
+                                        bitrate_kbps,
                                         owner_busy,
                                         cur_preset,
+                                        &monitors,
+                                        active_monitor,
+                                        audio_enabled,
                                         &cmd_tx,
                                         &mut toggle_fullscreen,
                                         &mut close_viewer,
@@ -3843,6 +3905,7 @@ impl RemoteControlApp {
                                 .iter()
                                 .any(|ev| matches!(ev, Event::WindowFocused(false)));
                             if lost_focus {
+                                release_intercepted_win_keys();
                                 for (held, vk) in [
                                     (&mut mods.0, 0x11u16), // VK_CONTROL
                                     (&mut mods.1, 0x10u16), // VK_SHIFT
@@ -3988,6 +4051,29 @@ impl RemoteControlApp {
                     }
                 });
 
+            if reconnecting {
+                egui::Area::new(egui::Id::new("viewer_reconnect_banner"))
+                    .order(Order::Foreground)
+                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, if is_fullscreen { 48.0 } else { 44.0 }))
+                    .interactable(false)
+                    .show(vctx, |ui| {
+                        Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(180, 83, 9, 238))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(14.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "网络波动，正在自动重连 ({reconnect_attempt}/{reconnect_max_attempts})... 保留当前画面"
+                                    ))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                                );
+                            });
+                    });
+            }
+
             if toggle_fullscreen {
                 self.viewer_fullscreen = !self.viewer_fullscreen;
                 if self.viewer_fullscreen {
@@ -3996,9 +4082,14 @@ impl RemoteControlApp {
                 }
                 vctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.viewer_fullscreen));
             }
+            set_fullscreen_win_key_capture(
+                self.viewer_fullscreen && self.viewer_fs_sys_keys_enabled && !close_viewer,
+            );
         });
 
         if close_viewer {
+            set_fullscreen_win_key_capture(false);
+            self.audio_player.stop();
             let _ = self.cmd_tx.send(UiCommand::DisconnectViewer);
         }
     }
@@ -4014,8 +4105,13 @@ impl RemoteControlApp {
         fps: u32,
         rem_w: u32,
         rem_h: u32,
+        capture_backend: &str,
+        bitrate_kbps: u32,
         owner_busy: bool,
         cur_preset: ImageQualityPreset,
+        monitors: &[MonitorInfo],
+        active_monitor: i32,
+        audio_enabled: bool,
         cmd_tx: &mpsc::UnboundedSender<UiCommand>,
         toggle_fullscreen: &mut bool,
         close_viewer: &mut bool,
@@ -4038,10 +4134,17 @@ impl RemoteControlApp {
             let (drect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
             ui.painter().circle_filled(drect.center(), 3.5, badge_col);
             ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+            let bw_txt = if bitrate_kbps >= 1000 {
+                format!("{:.1}Mbps", bitrate_kbps as f32 / 1000.0)
+            } else {
+                format!("{bitrate_kbps}kbps")
+            };
             ui.label(
-                RichText::new(format!("RTT {rtt_ms}ms · {fps}FPS · {rem_w}×{rem_h}"))
-                    .size(11.0)
-                    .color(Color32::from_rgb(195, 200, 210)),
+                RichText::new(format!(
+                    "{rtt_ms}ms · {fps}FPS · {rem_w}×{rem_h} · {capture_backend} {bw_txt}"
+                ))
+                .size(11.0)
+                .color(Color32::from_rgb(195, 200, 210)),
             );
 
             if owner_busy {
@@ -4066,6 +4169,9 @@ impl RemoteControlApp {
                     true,
                     link_mode,
                     cur_preset,
+                    monitors,
+                    active_monitor,
+                    audio_enabled,
                     cmd_tx,
                     toggle_fullscreen,
                     close_viewer,
@@ -4078,6 +4184,9 @@ impl RemoteControlApp {
                         ui,
                         link_mode,
                         cur_preset,
+                        monitors,
+                        active_monitor,
+                        audio_enabled,
                         cmd_tx,
                         toggle_fullscreen,
                         close_viewer,
@@ -4087,6 +4196,27 @@ impl RemoteControlApp {
         });
     }
 
+    fn next_monitor_index(monitors: &[MonitorInfo], current: i32) -> i32 {
+        if monitors.len() <= 1 {
+            return 0;
+        }
+        if current < 0 {
+            0
+        } else if (current as usize) + 1 < monitors.len() {
+            current + 1
+        } else {
+            -1 // combined all monitors
+        }
+    }
+
+    fn monitor_button_label(monitors: &[MonitorInfo], active_monitor: i32) -> String {
+        if active_monitor < 0 {
+            format!("全屏({})", monitors.len())
+        } else {
+            format!("屏{}", active_monitor + 1)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_viewer_toolbar_actions_ltr(
         &mut self,
@@ -4094,6 +4224,9 @@ impl RemoteControlApp {
         is_fullscreen_floating: bool,
         link_mode: &LinkMode,
         cur_preset: ImageQualityPreset,
+        monitors: &[MonitorInfo],
+        active_monitor: i32,
+        audio_enabled: bool,
         cmd_tx: &mpsc::UnboundedSender<UiCommand>,
         toggle_fullscreen: &mut bool,
         close_viewer: &mut bool,
@@ -4154,6 +4287,31 @@ impl RemoteControlApp {
         }
 
         if is_fullscreen_floating {
+            let sys_on = self.viewer_fs_sys_keys_enabled;
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if sys_on { "系统键:远端" } else { "系统键:本机" })
+                            .size(11.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(if sys_on {
+                        Color32::from_rgb(224, 59, 86)
+                    } else {
+                        Color32::from_rgb(48, 52, 60)
+                    })
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(4.0)),
+                )
+                .on_hover_text("切换全屏系统组合键透传（Win+组合键 / Alt+Tab / Win+L 远端锁屏）")
+                .clicked()
+            {
+                self.viewer_fs_sys_keys_enabled = !self.viewer_fs_sys_keys_enabled;
+                if !self.viewer_fs_sys_keys_enabled {
+                    set_fullscreen_win_key_capture(false);
+                }
+            }
+
             let fill_on = self.viewer_fs_fill_screen;
             if ui
                 .add(
@@ -4175,6 +4333,48 @@ impl RemoteControlApp {
             {
                 self.viewer_fs_fill_screen = !self.viewer_fs_fill_screen;
             }
+        }
+
+        if monitors.len() > 1 {
+            let mon_lbl = Self::monitor_button_label(monitors, active_monitor);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(mon_lbl).size(11.0).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(53, 116, 240))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(4.0)),
+                )
+                .on_hover_text("切换被控端显示器（依次切换各屏幕及合并全屏）")
+                .clicked()
+            {
+                let next_idx = Self::next_monitor_index(monitors, active_monitor);
+                let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetMonitor {
+                    monitor_index: next_idx,
+                }));
+            }
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if audio_enabled { "声音:开" } else { "声音:关" })
+                        .size(11.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(if audio_enabled {
+                    Color32::from_rgb(22, 163, 74)
+                } else {
+                    Color32::from_rgb(48, 52, 60)
+                })
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(4.0)),
+            )
+            .on_hover_text("开启/静音被控端系统声音回传")
+            .clicked()
+        {
+            let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetAudioEnabled {
+                enabled: !audio_enabled,
+            }));
         }
 
         if ui
@@ -4308,6 +4508,9 @@ impl RemoteControlApp {
         ui: &mut Ui,
         link_mode: &LinkMode,
         cur_preset: ImageQualityPreset,
+        monitors: &[MonitorInfo],
+        active_monitor: i32,
+        audio_enabled: bool,
         cmd_tx: &mpsc::UnboundedSender<UiCommand>,
         toggle_fullscreen: &mut bool,
         close_viewer: &mut bool,
@@ -4348,6 +4551,46 @@ impl RemoteControlApp {
             .clicked()
         {
             let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SendCtrlAltDel));
+        }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if audio_enabled { "声音:开" } else { "声音:关" })
+                        .size(11.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(if audio_enabled {
+                    Color32::from_rgb(22, 163, 74)
+                } else {
+                    Color32::from_rgb(48, 52, 60)
+                })
+                .stroke(Stroke::NONE)
+                .rounding(Rounding::same(4.0)),
+            )
+            .on_hover_text("开启/静音被控端系统声音回传")
+            .clicked()
+        {
+            let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetAudioEnabled {
+                enabled: !audio_enabled,
+            }));
+        }
+        if monitors.len() > 1 {
+            let mon_lbl = Self::monitor_button_label(monitors, active_monitor);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(mon_lbl).size(11.0).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(53, 116, 240))
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(4.0)),
+                )
+                .on_hover_text("切换被控端显示器（依次切换各屏幕及合并全屏）")
+                .clicked()
+            {
+                let next_idx = Self::next_monitor_index(monitors, active_monitor);
+                let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetMonitor {
+                    monitor_index: next_idx,
+                }));
+            }
         }
         if ui
             .add(

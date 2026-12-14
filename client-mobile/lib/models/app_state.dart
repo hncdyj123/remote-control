@@ -106,6 +106,103 @@ class ControlRecordModel {
   }
 }
 
+class MonitorInfoModel {
+  final int index;
+  final String name;
+  final int left;
+  final int top;
+  final int width;
+  final int height;
+  final bool isPrimary;
+
+  const MonitorInfoModel({
+    required this.index,
+    required this.name,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    required this.isPrimary,
+  });
+
+  factory MonitorInfoModel.fromJson(Map<String, dynamic> json) {
+    return MonitorInfoModel(
+      index: (json['index'] as num?)?.toInt() ?? 0,
+      name: (json['name'] ?? '显示器').toString(),
+      left: (json['left'] as num?)?.toInt() ?? 0,
+      top: (json['top'] as num?)?.toInt() ?? 0,
+      width: (json['width'] as num?)?.toInt() ?? 1920,
+      height: (json['height'] as num?)?.toInt() ?? 1080,
+      isPrimary: json['isPrimary'] == true,
+    );
+  }
+}
+
+class RemoteFileEntryModel {
+  final String name;
+  final String path;
+  final bool isDir;
+  final int size;
+  final int modifiedMs;
+
+  const RemoteFileEntryModel({
+    required this.name,
+    required this.path,
+    required this.isDir,
+    required this.size,
+    required this.modifiedMs,
+  });
+
+  factory RemoteFileEntryModel.fromJson(Map<String, dynamic> json) {
+    return RemoteFileEntryModel(
+      name: (json['name'] ?? '').toString(),
+      path: (json['path'] ?? '').toString(),
+      isDir: json['is_dir'] == true || json['isDir'] == true,
+      size: (json['size'] as num?)?.toInt() ?? 0,
+      modifiedMs: (json['modified_ms'] as num?)?.toInt() ??
+          (json['modifiedMs'] as num?)?.toInt() ??
+          0,
+    );
+  }
+}
+
+class FileTransferItemModel {
+  final int transferId;
+  final String direction;
+  final String fileName;
+  final int totalBytes;
+  final int transferredBytes;
+  final String status;
+  final String? errorMessage;
+
+  const FileTransferItemModel({
+    required this.transferId,
+    required this.direction,
+    required this.fileName,
+    required this.totalBytes,
+    required this.transferredBytes,
+    required this.status,
+    this.errorMessage,
+  });
+
+  double get progress {
+    if (totalBytes <= 0) return status == 'completed' ? 1.0 : 0.0;
+    return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+  }
+
+  factory FileTransferItemModel.fromJson(Map<String, dynamic> json) {
+    return FileTransferItemModel(
+      transferId: (json['transferId'] as num?)?.toInt() ?? 0,
+      direction: (json['direction'] ?? 'download').toString(),
+      fileName: (json['fileName'] ?? '').toString(),
+      totalBytes: (json['totalBytes'] as num?)?.toInt() ?? 0,
+      transferredBytes: (json['transferredBytes'] as num?)?.toInt() ?? 0,
+      status: (json['status'] ?? 'in_progress').toString(),
+      errorMessage: json['errorMessage']?.toString(),
+    );
+  }
+}
+
 class ViewerSessionModel {
   final String peerId;
   final String peerIdFormatted;
@@ -120,6 +217,21 @@ class ViewerSessionModel {
   final String statusText;
   final int latestFrameSeq;
   final bool clipboardSyncEnabled;
+  final List<MonitorInfoModel> monitors;
+  final int activeMonitor;
+  final bool audioEnabled;
+  final String captureBackend;
+  final String codecName;
+  final int bitrateKbps;
+  final bool preferH264;
+  final bool reconnecting;
+  final int reconnectAttempt;
+  final int reconnectMaxAttempts;
+  final String remotePath;
+  final List<RemoteFileEntryModel> remoteEntries;
+  final bool remoteLoading;
+  final String? remoteError;
+  final List<FileTransferItemModel> transfers;
 
   const ViewerSessionModel({
     required this.peerId,
@@ -135,6 +247,21 @@ class ViewerSessionModel {
     required this.statusText,
     required this.latestFrameSeq,
     required this.clipboardSyncEnabled,
+    this.monitors = const [],
+    this.activeMonitor = 0,
+    this.audioEnabled = false,
+    this.captureBackend = 'DXGI',
+    this.codecName = 'Tile-JPEG',
+    this.bitrateKbps = 0,
+    this.preferH264 = false,
+    this.reconnecting = false,
+    this.reconnectAttempt = 0,
+    this.reconnectMaxAttempts = 5,
+    this.remotePath = '',
+    this.remoteEntries = const [],
+    this.remoteLoading = false,
+    this.remoteError,
+    this.transfers = const [],
   });
 
   factory ViewerSessionModel.fromJson(Map<String, dynamic> json) {
@@ -152,6 +279,30 @@ class ViewerSessionModel {
       statusText: (json['statusText'] ?? '').toString(),
       latestFrameSeq: (json['latestFrameSeq'] as num?)?.toInt() ?? 0,
       clipboardSyncEnabled: json['clipboardSyncEnabled'] != false,
+      monitors: (json['monitors'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(MonitorInfoModel.fromJson)
+          .toList(),
+      activeMonitor: (json['activeMonitor'] as num?)?.toInt() ?? 0,
+      audioEnabled: json['audioEnabled'] == true,
+      captureBackend: (json['captureBackend'] ?? 'DXGI').toString(),
+      codecName: (json['codecName'] ?? 'Tile-JPEG').toString(),
+      bitrateKbps: (json['bitrateKbps'] as num?)?.toInt() ?? 0,
+      preferH264: json['preferH264'] == true,
+      reconnecting: json['reconnecting'] == true,
+      reconnectAttempt: (json['reconnectAttempt'] as num?)?.toInt() ?? 0,
+      reconnectMaxAttempts: (json['reconnectMaxAttempts'] as num?)?.toInt() ?? 5,
+      remotePath: (json['remotePath'] ?? '').toString(),
+      remoteEntries: (json['remoteEntries'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(RemoteFileEntryModel.fromJson)
+          .toList(),
+      remoteLoading: json['remoteLoading'] == true,
+      remoteError: json['remoteError']?.toString(),
+      transfers: (json['transfers'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(FileTransferItemModel.fromJson)
+          .toList(),
     );
   }
 }

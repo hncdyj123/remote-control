@@ -11,12 +11,18 @@ import '../ffi/rc_bindings.dart';
 import '../models/app_state.dart';
 
 class RcController extends ChangeNotifier {
+  static const MethodChannel _audioChannel =
+      MethodChannel('com.rc.rc_mobile/audio');
+
   RcMobileBindings? _bindings;
   MobileAppState _state = const MobileAppState();
   ThemeMode _themeMode = ThemeMode.light;
 
   Timer? _stateTimer;
   Timer? _frameTimer;
+  Timer? _audioTimer;
+  bool _nativeAudioStarted = false;
+  String _localDownloadDir = '';
 
   bool _initialized = false;
   String? _initError;
@@ -55,6 +61,11 @@ class RcController extends ChangeNotifier {
       if (!dataDir.existsSync()) {
         dataDir.createSync(recursive: true);
       }
+      final dlDir = Directory('${dir.path}${Platform.pathSeparator}Downloads');
+      if (!dlDir.existsSync()) {
+        dlDir.createSync(recursive: true);
+      }
+      _localDownloadDir = dlDir.path;
 
       final osLabel = Platform.isAndroid
           ? 'Android'
@@ -89,6 +100,10 @@ class RcController extends ChangeNotifier {
       _frameTimer = Timer.periodic(
         const Duration(milliseconds: 16),
         (_) => _pollFrame(),
+      );
+      _audioTimer = Timer.periodic(
+        const Duration(milliseconds: 20),
+        (_) => _pollAudio(),
       );
       notifyListeners();
     } catch (e) {
@@ -127,6 +142,10 @@ class RcController extends ChangeNotifier {
         _currentImage = null;
         _lastFrameSeq = 0;
       }
+      if ((next.viewer == null || !next.viewer!.audioEnabled) &&
+          _nativeAudioStarted) {
+        _stopNativeAudio();
+      }
 
       _state = next;
       notifyListeners();
@@ -138,17 +157,18 @@ class RcController extends ChangeNotifier {
   void _pollFrame() {
     final b = _bindings;
     if (b == null || _state.viewer == null || _decodingFrame) return;
-    final frame = b.takeLatestFrame(_lastFrameSeq);
+    final frame = b.takeLatestFrameBorrowed(_lastFrameSeq);
     if (frame == null) return;
 
     _lastFrameSeq = frame.seq;
     _decodingFrame = true;
     ui.decodeImageFromPixels(
-      frame.rgba,
+      frame.rgbaView,
       frame.width,
       frame.height,
       ui.PixelFormat.rgba8888,
       (ui.Image img) {
+        frame.dispose();
         final prev = _currentImage;
         _currentImage = img;
         _decodingFrame = false;
@@ -160,6 +180,31 @@ class RcController extends ChangeNotifier {
       },
     );
   }
+
+  void _pollAudio() {
+    final b = _bindings;
+    final viewer = _state.viewer;
+    if (b == null || viewer == null || !viewer.audioEnabled) return;
+    if (!_nativeAudioStarted) {
+      _nativeAudioStarted = true;
+      _audioChannel.invokeMethod<void>('start', {'sampleRate': 24000}).catchError(
+        (_) {},
+      );
+    }
+    for (var i = 0; i < 3; i++) {
+      final pcm = b.takeAudioPcmBytes();
+      if (pcm == null || pcm.isEmpty) break;
+      _audioChannel.invokeMethod<void>('write', {'pcm': pcm}).catchError((_) {});
+    }
+  }
+
+  void _stopNativeAudio() {
+    if (!_nativeAudioStarted) return;
+    _nativeAudioStarted = false;
+    _audioChannel.invokeMethod<void>('stop').catchError((_) {});
+  }
+
+  String get localDownloadDir => _localDownloadDir;
 
   // ---- Account & Settings ----
   void login({
@@ -297,6 +342,10 @@ class RcController extends ChangeNotifier {
     _bindings?.sendCtrlAltDel();
   }
 
+  void sendLockScreen() {
+    _bindings?.sendLockScreen();
+  }
+
   void setQuality(int presetIdx) {
     _bindings?.setQuality(presetIdx);
     _pollState();
@@ -304,6 +353,52 @@ class RcController extends ChangeNotifier {
 
   void setFrameRate(int maxFps) {
     _bindings?.setFrameRate(maxFps);
+  }
+
+  void setCursorOverlay(bool showDot) {
+    _bindings?.setCursorOverlay(showDot);
+  }
+
+  void setMonitor(int monitorIndex) {
+    _bindings?.setMonitor(monitorIndex);
+    _pollState();
+  }
+
+  void setAudioEnabled(bool enabled) {
+    _bindings?.setAudioEnabled(enabled);
+    if (!enabled) {
+      _stopNativeAudio();
+    }
+    _pollState();
+  }
+
+  void setVideoCodec(bool preferH264) {
+    _bindings?.setVideoCodec(preferH264);
+    _pollState();
+  }
+
+  void fileListRemote(String path) {
+    _bindings?.fileListRemote(path);
+    _pollState();
+  }
+
+  void fileDownload(String remotePath, {String? localDir}) {
+    final dir = (localDir != null && localDir.isNotEmpty)
+        ? localDir
+        : _localDownloadDir;
+    if (dir.isEmpty) return;
+    _bindings?.fileDownload(remotePath, dir);
+    _pollState();
+  }
+
+  void fileUpload(String localPath, String remoteDir) {
+    _bindings?.fileUpload(localPath, remoteDir);
+    _pollState();
+  }
+
+  void fileCancel(int transferId) {
+    _bindings?.fileCancel(transferId);
+    _pollState();
   }
 
   Future<bool> pushLocalClipboardToRemote() async {
@@ -318,6 +413,8 @@ class RcController extends ChangeNotifier {
   void dispose() {
     _stateTimer?.cancel();
     _frameTimer?.cancel();
+    _audioTimer?.cancel();
+    _stopNativeAudio();
     _currentImage?.dispose();
     super.dispose();
   }

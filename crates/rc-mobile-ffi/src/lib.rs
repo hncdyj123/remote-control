@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rc_core::config::{AppConfig, ControlRecord, ImageQualityPreset, SavedDevice, StorageManager};
+use rc_core::file_transfer::{TransferDirection, TransferStatus};
 use rc_core::net::{
     spawn_network_engine, AccountDeviceItem, LinkMode, SharedAppState, UiCommand,
 };
 use rc_core::platform::{ControllerOnlyHostPlatform, MemoryClipboardBridge};
-use rc_core::protocol::PeerMessage;
+use rc_core::protocol::{MonitorInfo, PeerMessage, RemoteFileEntry};
 use serde::Serialize;
 use tokio::sync::mpsc;
 
@@ -37,6 +38,18 @@ pub struct RcFrameHandle {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct MobileTransferItem {
+    transfer_id: u32,
+    direction: String,
+    file_name: String,
+    total_bytes: u64,
+    transferred_bytes: u64,
+    status: String,
+    error_message: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MobileViewerSnapshot {
     peer_id: String,
     peer_id_formatted: String,
@@ -51,6 +64,21 @@ struct MobileViewerSnapshot {
     status_text: String,
     latest_frame_seq: u32,
     clipboard_sync_enabled: bool,
+    monitors: Vec<MonitorInfo>,
+    active_monitor: i32,
+    audio_enabled: bool,
+    capture_backend: String,
+    codec_name: String,
+    bitrate_kbps: u32,
+    prefer_h264: bool,
+    reconnecting: bool,
+    reconnect_attempt: u8,
+    reconnect_max_attempts: u8,
+    remote_path: String,
+    remote_entries: Vec<RemoteFileEntry>,
+    remote_loading: bool,
+    remote_error: Option<String>,
+    transfers: Vec<MobileTransferItem>,
 }
 
 #[derive(Serialize)]
@@ -243,6 +271,34 @@ pub extern "C" fn rc_mobile_get_state_json() -> *mut c_char {
                 LinkMode::P2pDirect(_) => "p2p".to_string(),
                 LinkMode::TcpRelay => "relay".to_string(),
             };
+            let transfers = v
+                .file_manager
+                .transfers
+                .iter()
+                .map(|t| MobileTransferItem {
+                    transfer_id: t.transfer_id,
+                    direction: match t.direction {
+                        TransferDirection::Download => "download".to_string(),
+                        TransferDirection::Upload => "upload".to_string(),
+                    },
+                    file_name: t.file_name.clone(),
+                    total_bytes: t.total_size,
+                    transferred_bytes: t.transferred_bytes,
+                    status: match t.status {
+                        TransferStatus::Pending | TransferStatus::Active => {
+                            "in_progress".to_string()
+                        }
+                        TransferStatus::Completed => "completed".to_string(),
+                        TransferStatus::Failed => "failed".to_string(),
+                        TransferStatus::Cancelled => "cancelled".to_string(),
+                    },
+                    error_message: if t.status == TransferStatus::Failed && !t.message.is_empty() {
+                        Some(t.message.clone())
+                    } else {
+                        None
+                    },
+                })
+                .collect();
             MobileViewerSnapshot {
                 peer_id: v.peer_id.clone(),
                 peer_id_formatted: AppConfig::format_device_id(&v.peer_id),
@@ -257,6 +313,21 @@ pub extern "C" fn rc_mobile_get_state_json() -> *mut c_char {
                 status_text: v.status_text.clone(),
                 latest_frame_seq: v.latest_frame.as_ref().map(|(s, _)| *s).unwrap_or(0),
                 clipboard_sync_enabled: v.file_manager.clipboard_sync_enabled,
+                monitors: v.monitors.clone(),
+                active_monitor: v.active_monitor,
+                audio_enabled: v.audio_enabled,
+                capture_backend: v.capture_backend.clone(),
+                codec_name: v.codec_name.clone(),
+                bitrate_kbps: v.bitrate_kbps,
+                prefer_h264: v.prefer_h264,
+                reconnecting: v.reconnecting,
+                reconnect_attempt: v.reconnect_attempt,
+                reconnect_max_attempts: v.reconnect_max_attempts,
+                remote_path: v.file_manager.remote_path.clone(),
+                remote_entries: v.file_manager.remote_entries.clone(),
+                remote_loading: v.file_manager.remote_loading,
+                remote_error: v.file_manager.remote_error.clone(),
+                transfers,
             }
         });
 
@@ -585,6 +656,173 @@ pub extern "C" fn rc_mobile_send_ctrl_alt_del() -> i32 {
         .cmd_tx
         .send(UiCommand::SendViewerMsg(PeerMessage::SendCtrlAltDel))
     {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_send_lock_screen() -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt
+        .cmd_tx
+        .send(UiCommand::SendViewerMsg(PeerMessage::LockScreen))
+    {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_set_cursor_overlay(show_dot: i32) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt
+        .cmd_tx
+        .send(UiCommand::SendViewerMsg(PeerMessage::SetCursorOverlay {
+            show_dot: show_dot != 0,
+        })) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_set_monitor(monitor_index: i32) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt
+        .cmd_tx
+        .send(UiCommand::SendViewerMsg(PeerMessage::SetMonitor {
+            monitor_index,
+        })) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_set_audio_enabled(enabled: i32) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt
+        .cmd_tx
+        .send(UiCommand::SendViewerMsg(PeerMessage::SetAudioEnabled {
+            enabled: enabled != 0,
+        })) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+/// Pops one decoded 24 kHz mono PCM16 audio chunk into `out_samples` (up to `max_samples`).
+/// Returns the number of i16 samples written, 0 if queue is empty, or negative on error.
+#[no_mangle]
+pub extern "C" fn rc_mobile_take_audio_pcm(out_samples: *mut i16, max_samples: usize) -> i32 {
+    if out_samples.is_null() || max_samples == 0 {
+        return -1;
+    }
+    let Some(rt) = RUNTIME.get() else {
+        return -2;
+    };
+    let chunk_opt = {
+        let mut st = rt.shared.lock().unwrap();
+        st.viewer
+            .as_mut()
+            .and_then(|v| v.audio_pcm_queue.pop_front())
+    };
+    let Some(chunk) = chunk_opt else {
+        return 0;
+    };
+    let count = chunk.len().min(max_samples);
+    unsafe {
+        std::ptr::copy_nonoverlapping(chunk.as_ptr(), out_samples, count);
+    }
+    count as i32
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_set_video_codec(prefer_h264: i32) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt
+        .cmd_tx
+        .send(UiCommand::SendViewerMsg(PeerMessage::SetVideoCodec {
+            prefer_h264: prefer_h264 != 0,
+        })) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_file_list_remote(path: *const c_char) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    let p = unsafe { c_str_to_string(path) };
+    match rt.cmd_tx.send(UiCommand::FileListRemote { path: p }) {
+        Ok(_) => 0,
+        Err(_) => -2,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_file_download(
+    remote_path: *const c_char,
+    local_dir: *const c_char,
+) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    let rpath = unsafe { c_str_to_string(remote_path) };
+    let ldir = unsafe { c_str_to_string(local_dir) };
+    if rpath.trim().is_empty() || ldir.trim().is_empty() {
+        return -2;
+    }
+    match rt.cmd_tx.send(UiCommand::FileDownload {
+        remote_path: rpath,
+        local_dir: PathBuf::from(ldir),
+    }) {
+        Ok(_) => 0,
+        Err(_) => -3,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_file_upload(
+    local_path: *const c_char,
+    remote_dir: *const c_char,
+) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    let lpath = unsafe { c_str_to_string(local_path) };
+    let rdir = unsafe { c_str_to_string(remote_dir) };
+    if lpath.trim().is_empty() {
+        return -2;
+    }
+    match rt.cmd_tx.send(UiCommand::FileUpload {
+        local_path: PathBuf::from(lpath),
+        remote_dir: rdir,
+    }) {
+        Ok(_) => 0,
+        Err(_) => -3,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rc_mobile_file_cancel(transfer_id: u32) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    match rt.cmd_tx.send(UiCommand::FileCancel { transfer_id }) {
         Ok(_) => 0,
         Err(_) => -2,
     }

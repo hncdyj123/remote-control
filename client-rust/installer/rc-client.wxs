@@ -2,8 +2,8 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
            Name="灵犀控"
-           Language="1033"
-           Codepage="65001"
+           Language="2052"
+           Codepage="936"
            Version="$(var.ProductVersion)"
            Manufacturer="灵犀控"
            UpgradeCode="B8E6D7B2-6E9D-4F62-9A61-7D9C2E3F4A18">
@@ -11,7 +11,7 @@
              Compressed="yes"
              InstallScope="perMachine"
              Platform="x64"
-             SummaryCodepage="65001"
+             SummaryCodepage="936"
              Description="灵犀控 桌面客户端安装包" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of RemoteControl is already installed." />

@@ -251,6 +251,7 @@ if ($Format -eq "all" -or $Format -eq "msi") {
         "-nologo",
         "-ext", "WixUIExtension",
         "-ext", "WixUtilExtension",
+        "-cultures:zh-cn",
         "-spdb"
     )
     if ($env:GITHUB_ACTIONS -eq "true") {

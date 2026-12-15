@@ -181,6 +181,8 @@ fn main() -> eframe::Result<()> {
         public_tcp_addr: String::new(),
         public_udp_addr: String::new(),
         local_udp_port: 0,
+        local_candidates: Vec::new(),
+        last_p2p_diag: String::new(),
         online_peers: HashMap::new(),
         account_devices: Vec::new(),
         account_devices_loading: false,
@@ -206,7 +208,7 @@ fn main() -> eframe::Result<()> {
         centered: true,
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
-            .with_title("远程控制")
+            .with_title("灵犀控")
             .with_inner_size([800.0, 550.0])
             .with_min_inner_size([800.0, 550.0])
             .with_max_inner_size([800.0, 550.0])
@@ -223,7 +225,7 @@ fn main() -> eframe::Result<()> {
 
     let launched_by_autostart = args.autostart;
     let run_res = eframe::run_native(
-        "远程控制",
+        "灵犀控",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(RemoteControlApp::new(

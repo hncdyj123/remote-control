@@ -113,7 +113,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           ),
                         ),
                   Text(
-                    'RemoteControl 移动主控端',
+                    '灵犀控 移动主控端',
                     style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                           fontWeight: FontWeight.w700,
                         ),

@@ -1,6 +1,6 @@
 [package]
 name = "rc-client"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "RemoteControl 2-in-1 Controller & Controlled Desktop Client (Windows 10+)"
 
@@ -49,4 +49,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
 ] }

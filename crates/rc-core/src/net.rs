@@ -100,6 +100,7 @@ pub struct ViewerSessionView {
     pub reconnecting: bool,
     pub reconnect_attempt: u8,
     pub reconnect_max_attempts: u8,
+    pub p2p_diag: String,
 }
 
 pub struct IncomingSessionView {
@@ -143,6 +144,8 @@ pub struct SharedAppState {
     pub public_tcp_addr: String,
     pub public_udp_addr: String,
     pub local_udp_port: u16,
+    pub local_candidates: Vec<String>,
+    pub last_p2p_diag: String,
     pub online_peers: HashMap<String, String>,
     pub account_devices: Vec<AccountDeviceItem>,
     pub account_devices_loading: bool,
@@ -253,38 +256,167 @@ pub fn spawn_network_engine(
     cmd_tx
 }
 
-fn discover_local_candidates(udp_v4_port: u16, udp_v6_port: Option<u16>) -> Vec<String> {
+fn is_rfc1918_lan(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn is_virtual_benchmark_or_cgnat(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // 198.18.0.0/15 (commonly used by Clash/Mihomo TUN fake-ip) or 100.64.0.0/10 (CGNAT/Tailscale)
+    (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+fn is_global_unicast_v6(ip: std::net::Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_link_local && !is_ula
+}
+
+fn discover_local_candidates(
+    udp_v4_port: u16,
+    udp_v6_port: Option<u16>,
+    host_ips: &[IpAddr],
+) -> Vec<String> {
     let mut out = Vec::new();
-    // Prioritize global unicast IPv6 (direct P2P without NAT traversal when both peers have IPv6)
-    if let Some(v6_port) = udp_v6_port {
-        if let Ok(sock6) = StdUdpSocket::bind("[::]:0") {
-            let _ = sock6
-                .connect("[2400:3200::1]:53")
-                .or_else(|_| sock6.connect("[2001:4860:4860::8888]:80"));
-            if let Ok(local) = sock6.local_addr() {
-                if let IpAddr::V6(ip) = local.ip() {
-                    let seg0 = ip.segments()[0];
-                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                    if !ip.is_loopback() && !ip.is_unspecified() && !is_link_local && !is_ula {
-                        out.push(format!("[{ip}]:{v6_port}"));
+    let mut v6_list: Vec<std::net::Ipv6Addr> = Vec::new();
+    let mut lan_v4: Vec<std::net::Ipv4Addr> = Vec::new();
+    let mut other_v4: Vec<std::net::Ipv4Addr> = Vec::new();
+
+    // 1. Ingest all real OS-enumerated network adapter IPs first (physical NICs ordered first).
+    for &ip in host_ips {
+        match ip {
+            IpAddr::V6(v6) => {
+                if is_global_unicast_v6(v6) && !v6_list.contains(&v6) {
+                    v6_list.push(v6);
+                }
+            }
+            IpAddr::V4(v4) => {
+                if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local() {
+                    if is_rfc1918_lan(v4) {
+                        if !lan_v4.contains(&v4) {
+                            lan_v4.push(v4);
+                        }
+                    } else if !other_v4.contains(&v4) {
+                        other_v4.push(v4);
                     }
                 }
             }
         }
     }
-    if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.connect("8.8.8.8:80");
-        if let Ok(local) = sock.local_addr() {
-            if let IpAddr::V4(ip) = local.ip() {
-                if !ip.is_loopback() && !ip.is_unspecified() {
-                    out.push(format!("{ip}:{udp_v4_port}"));
+
+    // 2. Supplement with route-probing fallback (covers platforms without host enumeration).
+    if udp_v6_port.is_some() {
+        for probe_target in ["[2400:3200::1]:53", "[2001:4860:4860::8888]:80"] {
+            if let Ok(sock6) = StdUdpSocket::bind("[::]:0") {
+                if sock6.connect(probe_target).is_ok() {
+                    if let Ok(local) = sock6.local_addr() {
+                        if let IpAddr::V6(v6) = local.ip() {
+                            if is_global_unicast_v6(v6) && !v6_list.contains(&v6) {
+                                v6_list.push(v6);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+
+    for probe_target in [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "192.168.31.1:80",
+        "192.168.50.1:80",
+        "192.168.10.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "223.5.5.5:53",
+        "8.8.8.8:80",
+    ] {
+        if let Ok(sock) = StdUdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe_target).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let IpAddr::V4(ip) = local.ip() {
+                        if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                            if is_rfc1918_lan(ip) {
+                                if !lan_v4.contains(&ip) {
+                                    lan_v4.push(ip);
+                                }
+                            } else if !other_v4.contains(&ip) {
+                                other_v4.push(ip);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(v6_port) = udp_v6_port {
+        for v6 in v6_list {
+            let cand = format!("[{v6}]:{v6_port}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+
+    // Order: real RFC1918 LAN IPs -> other public/routable IPs -> virtual TUN/CGNAT IPs -> loopback last
+    other_v4.sort_by_key(|ip| is_virtual_benchmark_or_cgnat(*ip));
+    for ip in lan_v4.into_iter().chain(other_v4.into_iter()) {
+        let cand = format!("{ip}:{udp_v4_port}");
+        if !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
     out.push(format!("127.0.0.1:{udp_v4_port}"));
     out
+}
+
+fn expand_symmetric_nat_candidates(primary: &[SocketAddr], deltas: &[i32]) -> Vec<SocketAddr> {
+    let mut extra = Vec::new();
+    for addr in primary {
+        if let SocketAddr::V4(v4) = addr {
+            let ip = *v4.ip();
+            if ip.is_loopback() || ip.is_private() || ip.is_link_local() {
+                continue;
+            }
+            let base_port = v4.port();
+            for &delta in deltas {
+                let p = (base_port as i32) + delta;
+                if (1024..=65535).contains(&p) {
+                    let cand = SocketAddr::new(IpAddr::V4(ip), p as u16);
+                    if !primary.contains(&cand) && !extra.contains(&cand) {
+                        extra.push(cand);
+                    }
+                }
+            }
+        }
+    }
+    extra
+}
+
+fn format_cand_list(cands: &[SocketAddr]) -> String {
+    if cands.is_empty() {
+        return "无".to_string();
+    }
+    let shown: Vec<String> = cands.iter().take(4).map(|a| a.to_string()).collect();
+    if cands.len() > 4 {
+        format!("[{}, +{}]", shown.join(", "), cands.len() - 4)
+    } else {
+        format!("[{}]", shown.join(", "))
+    }
+}
+
+fn has_public_candidate(cands: &[SocketAddr]) -> bool {
+    cands.iter().any(|a| match a {
+        SocketAddr::V4(v4) => {
+            let ip = *v4.ip();
+            !ip.is_loopback() && !ip.is_private() && !ip.is_link_local()
+        }
+        SocketAddr::V6(v6) => is_global_unicast_v6(*v6.ip()),
+    })
 }
 
 async fn write_len_json<W: AsyncWriteExt + Unpin, T: serde::Serialize>(
@@ -403,8 +535,24 @@ impl UdpMultiplexer {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((n, src)) = recv_sock.recv_from(&mut buf).await else {
-                    break;
+                let (n, src) = match recv_sock.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // CRITICAL (Windows Winsock): Sending UDP to an unreachable port (e.g. peer's
+                        // 127.0.0.1:<port> or closed LAN port) triggers ICMP Port Unreachable, making
+                        // recv_from() return WSAECONNRESET (10054). Never break the recv loop on this!
+                        if !matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
+                        ) {
+                            warn!("UDP IPv4 recv_from transient error (continuing): {e}");
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        continue;
+                    }
                 };
                 let pkt = &buf[..n];
                 if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
@@ -428,8 +576,21 @@ impl UdpMultiplexer {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
                 loop {
-                    let Ok((n, src)) = s6.recv_from(&mut buf).await else {
-                        break;
+                    let (n, src) = match s6.recv_from(&mut buf).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            if !matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionRefused
+                                    | std::io::ErrorKind::Interrupted
+                                    | std::io::ErrorKind::WouldBlock
+                            ) {
+                                warn!("UDP IPv6 recv_from transient error (continuing): {e}");
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                            continue;
+                        }
                     };
                     let pkt = &buf[..n];
                     if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
@@ -470,8 +631,20 @@ impl UdpMultiplexer {
         self.sock.clone()
     }
 
-    fn local_candidates(&self) -> Vec<String> {
-        discover_local_candidates(self.local_port, self.local_port_v6)
+    fn local_candidates(
+        &self,
+        host: &dyn HostPlatform,
+        shared: &Arc<Mutex<SharedAppState>>,
+    ) -> Vec<String> {
+        let host_ips = host.enumerate_local_ips();
+        let cands = discover_local_candidates(self.local_port, self.local_port_v6, &host_ips);
+        if let Ok(mut st) = shared.lock() {
+            if st.local_candidates != cands {
+                st.local_candidates = cands.clone();
+                st.request_repaint();
+            }
+        }
+        cands
     }
 
     async fn send_probe(
@@ -488,10 +661,51 @@ impl UdpMultiplexer {
             ts,
             sig,
         };
-        if let Ok(bytes) = serde_json::to_vec(&probe) {
-            let target = format!("{server_host}:{probe_port}");
-            let _ = self.sock.send_to(&bytes, &target).await;
+        let Ok(bytes) = serde_json::to_vec(&probe) else {
+            return;
+        };
+        let target = format!("{server_host}:{probe_port}");
+        if let Ok(addrs) = tokio::net::lookup_host(&target).await {
+            let mut sent_v4 = false;
+            let mut sent_v6 = false;
+            for addr in addrs {
+                if addr.is_ipv4() && !sent_v4 {
+                    let _ = self.sock.send_to(&bytes, addr).await;
+                    sent_v4 = true;
+                } else if addr.is_ipv6() && !sent_v6 {
+                    if let Some(s6) = &self.sock_v6 {
+                        let _ = s6.send_to(&bytes, addr).await;
+                        sent_v6 = true;
+                    }
+                }
+                if sent_v4 && sent_v6 {
+                    break;
+                }
+            }
+            if sent_v4 || sent_v6 {
+                return;
+            }
         }
+        let _ = self.sock.send_to(&bytes, &target).await;
+    }
+
+    fn spawn_probe_burst(
+        self: &Arc<Self>,
+        server_host: String,
+        probe_port: u16,
+        device_id: String,
+        auth_token: String,
+    ) {
+        let mux = Arc::clone(self);
+        tokio::spawn(async move {
+            for delay_ms in [0u64, 300, 900] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                mux.send_probe(&server_host, probe_port, &device_id, &auth_token)
+                    .await;
+            }
+        });
     }
 }
 
@@ -1023,19 +1237,15 @@ async fn run_engine_loop(
             }
         });
 
-        let lan_addrs = udp_mux.local_candidates();
+        let lan_addrs = udp_mux.local_candidates(host.as_ref(), &shared);
         let _ = sig_out_tx.send(SignalMessage::Register {
             device_id: device_id.clone(),
             device_name,
             os_name: host.os_name(),
             local_addrs: lan_addrs,
-            version: "1.0.1".to_string(),
+            version: "1.0.2".to_string(),
             auth_token: auth_token.clone(),
         });
-
-        udp_mux
-            .send_probe(&server_host, signal_port, &device_id, &auth_token)
-            .await;
 
         let mut hb_interval = tokio::time::interval(Duration::from_secs(15));
         hb_interval.tick().await;
@@ -1084,7 +1294,7 @@ async fn run_engine_loop(
                                 } else {
                                     build_auth_proof(&session_id, &r.target_id, r.raw_code.trim())
                                 };
-                                let cands = udp_mux.local_candidates();
+                                let cands = udp_mux.local_candidates(host.as_ref(), &shared);
                                 let _ = sig_out_tx.send(SignalMessage::ConnectReq {
                                     session_id: session_id.clone(),
                                     from_device_id: my_id,
@@ -1160,7 +1370,7 @@ async fn run_engine_loop(
                         let ids: Vec<String> = st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect();
                         (st.config.device_id.clone(), ids)
                     };
-                    let addrs = udp_mux.local_candidates();
+                    let addrs = udp_mux.local_candidates(host.as_ref(), &shared);
                     let _ = sig_out_tx.send(SignalMessage::Heartbeat {
                         device_id: dev_id.clone(),
                         local_addrs: addrs,
@@ -1302,7 +1512,10 @@ async fn run_engine_loop(
                             } else {
                                 build_auth_proof(&session_id, &norm_target, raw_code.trim())
                             };
-                            let cands = udp_mux.local_candidates();
+                            let cands = udp_mux.local_candidates(host.as_ref(), &shared);
+                            udp_mux
+                                .send_probe(&server_host, signal_port, &my_id, &auth_token)
+                                .await;
 
                             let _ = sig_out_tx.send(SignalMessage::ConnectReq {
                                 session_id: session_id.clone(),
@@ -1437,7 +1650,12 @@ async fn run_engine_loop(
                                 st.config.saved_devices.iter().map(|d| d.device_id.clone()).collect()
                             };
                             let probe_p = if udp_probe_port > 0 { udp_probe_port } else { signal_port };
-                            udp_mux.send_probe(&server_host, probe_p, &device_id, &auth_token).await;
+                            udp_mux.spawn_probe_burst(
+                                server_host.clone(),
+                                probe_p,
+                                device_id.clone(),
+                                auth_token.clone(),
+                            );
                             if !saved_ids.is_empty() {
                                 let _ = sig_out_tx.send(SignalMessage::QueryOnline { device_ids: saved_ids });
                             }
@@ -1579,7 +1797,7 @@ async fn run_engine_loop(
                                 continue;
                             };
                             let (sw, sh) = host.screen_dimensions();
-                            let local_cands = udp_mux.local_candidates();
+                            let local_cands = udp_mux.local_candidates(host.as_ref(), &shared);
 
                             pending_controlled = Some(PendingControlledHandshake {
                                 session_id: session_id.clone(),
@@ -1588,6 +1806,14 @@ async fn run_engine_loop(
                                 auth_type_code: matched_auth,
                                 cipher: Arc::new(cipher),
                             });
+                            udp_mux
+                                .send_probe(
+                                    &server_host,
+                                    signal_port,
+                                    &cfg_snapshot.device_id,
+                                    &auth_token,
+                                )
+                                .await;
 
                             let _ = sig_out_tx.send(SignalMessage::ConnectResp {
                                 session_id,
@@ -2018,6 +2244,11 @@ fn spawn_controller_session(
                 reconnecting: false,
                 reconnect_attempt: 0,
                 reconnect_max_attempts: 5,
+                p2p_diag: if force_relay {
+                    "已开启强制中继（跳过 UDP 打洞）".to_string()
+                } else {
+                    "正在并发执行 UDP P2P 打洞...".to_string()
+                },
             });
             st.request_repaint();
             (
@@ -2033,17 +2264,41 @@ fn spawn_controller_session(
 
         // Step 1: Attempt UDP P2P Hole Punching unless force_relay
         let mut established: Option<EstablishedTransport> = None;
-        if !force_relay {
+        let my_pub_udp_snap = shared
+            .lock()
+            .map(|st| st.public_udp_addr.clone())
+            .unwrap_or_default();
+        let punch_diag: String;
+
+        if force_relay {
+            punch_diag = "已开启强制中继（跳过 UDP 打洞）".to_string();
+        } else {
             let parsed_cands: Vec<SocketAddr> = peer_candidates
                 .iter()
                 .filter_map(|s| s.parse::<SocketAddr>().ok())
                 .collect();
 
-            if !parsed_cands.is_empty() {
+            if parsed_cands.is_empty() {
+                punch_diag = "对端未提供任何 UDP 候选地址，直接回退中继".to_string();
+            } else {
+                let extra_tier1 = expand_symmetric_nat_candidates(
+                    &parsed_cands,
+                    &[1, 2, 3, 4, -1, -2, -3, -4],
+                );
+                let extra_tier2 = expand_symmetric_nat_candidates(
+                    &parsed_cands,
+                    &[5, 6, 7, 8, 9, 10, 11, 12],
+                );
+                let punch_started = Instant::now();
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(p2p_timeout_ms);
-                let mut punch_tick = tokio::time::interval(Duration::from_millis(140));
+                let mut punch_tick = tokio::time::interval(Duration::from_millis(120));
                 let ping_pkt = build_punch_packet(UDP_PKT_PUNCH_PING, tag);
                 let pong_pkt = build_punch_packet(UDP_PKT_PUNCH_PONG, tag);
+                let mut tick_count: u32 = 0;
+                let mut sent_pkts: u32 = 0;
+                let mut recv_pkts: u32 = 0;
+                let mut sym_probed = false;
+                let mut matched_src: Option<SocketAddr> = None;
 
                 while tokio::time::Instant::now() < deadline {
                     tokio::select! {
@@ -2051,15 +2306,36 @@ fn spawn_controller_session(
                         _ = punch_tick.tick() => {
                             for cand in &parsed_cands {
                                 udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                                sent_pkts = sent_pkts.saturating_add(1);
                             }
+                            if tick_count >= 3 && !extra_tier1.is_empty() {
+                                sym_probed = true;
+                                for cand in &extra_tier1 {
+                                    udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                                    sent_pkts = sent_pkts.saturating_add(1);
+                                }
+                            }
+                            if tick_count >= 6 && !extra_tier2.is_empty() {
+                                sym_probed = true;
+                                for cand in &extra_tier2 {
+                                    udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                                    sent_pkts = sent_pkts.saturating_add(1);
+                                }
+                            }
+                            tick_count = tick_count.saturating_add(1);
                         }
                         Some((src, pkt)) = udp_rx.recv() => {
                             if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                                recv_pkts = recv_pkts.saturating_add(1);
                                 if pkt[2] == UDP_PKT_PUNCH_PING {
                                     udp_mux.send_to_addr(&pong_pkt, src).await;
                                     udp_mux.send_to_addr(&ping_pkt, src).await;
+                                    sent_pkts = sent_pkts.saturating_add(2);
                                 } else if pkt[2] == UDP_PKT_PUNCH_PONG {
                                     udp_mux.send_to_addr(&pong_pkt, src).await;
+                                    udp_mux.send_to_addr(&pong_pkt, src).await;
+                                    sent_pkts = sent_pkts.saturating_add(2);
+                                    matched_src = Some(src);
                                     info!("Controller P2P hole punch succeeded -> {}", src);
                                     established = Some(EstablishedTransport::P2p {
                                         peer_addr: src,
@@ -2072,7 +2348,43 @@ fn spawn_controller_session(
                         }
                     }
                 }
+
+                let elapsed_ms = punch_started.elapsed().as_millis();
+                if let Some(src) = matched_src {
+                    let sym_note = if sym_probed { "，含对称端口探测" } else { "" };
+                    punch_diag = format!(
+                        "P2P 直连成功 -> {src} | 耗时 {elapsed_ms}ms | 主候选 {} 个{sym_note} | 收/发 {recv_pkts}/{sent_pkts} 包",
+                        parsed_cands.len()
+                    );
+                } else {
+                    let hint = if my_pub_udp_snap.is_empty() {
+                        "本机未探测到公网 UDP（检查 UDP 21116 或代理拦截）"
+                    } else if !has_public_candidate(&parsed_cands) {
+                        "对端未上报公网 UDP（检查对端 UDP 21116 探测）"
+                    } else if recv_pkts == 0 {
+                        "未收到对端任何 UDP 包（疑似对称型 NAT 或本机防火墙拦截）"
+                    } else {
+                        "收到单向 PING 但未完成 PONG 握手（疑似单侧 NAT 过滤）"
+                    };
+                    let my_pub_disp = if my_pub_udp_snap.is_empty() {
+                        "未探测到"
+                    } else {
+                        my_pub_udp_snap.as_str()
+                    };
+                    punch_diag = format!(
+                        "打洞超时回退中继 ({elapsed_ms}ms) | {hint} | 本机公网UDP: {my_pub_disp} | 对端候选: {} | 收/发 {recv_pkts}/{sent_pkts}",
+                        format_cand_list(&parsed_cands)
+                    );
+                }
             }
+        }
+        {
+            let mut st = shared.lock().unwrap();
+            st.last_p2p_diag = punch_diag.clone();
+            if let Some(v) = &mut st.viewer {
+                v.p2p_diag = punch_diag;
+            }
+            st.request_repaint();
         }
 
         // Step 2: Fallback to TCP Relay if P2P did not succeed
@@ -3418,18 +3730,38 @@ fn spawn_controlled_session(
 
         let mut established: Option<EstablishedTransport> = None;
         let mut switched_to_relay = force_relay;
+        let my_pub_udp_snap = shared
+            .lock()
+            .map(|st| st.public_udp_addr.clone())
+            .unwrap_or_default();
+        let host_punch_diag: String;
 
-        if !switched_to_relay {
+        if switched_to_relay {
+            host_punch_diag = "主控端已启用强制中继（跳过 UDP 打洞）".to_string();
+        } else {
             let parsed_cands: Vec<SocketAddr> = controller_candidates
                 .iter()
                 .filter_map(|s| s.parse::<SocketAddr>().ok())
                 .collect();
 
+            let extra_tier1 = expand_symmetric_nat_candidates(
+                &parsed_cands,
+                &[1, 2, 3, 4, -1, -2, -3, -4],
+            );
+            let extra_tier2 = expand_symmetric_nat_candidates(
+                &parsed_cands,
+                &[5, 6, 7, 8, 9, 10, 11, 12],
+            );
+            let punch_started = Instant::now();
             let deadline =
                 tokio::time::Instant::now() + Duration::from_millis(p2p_timeout_ms + 500);
-            let mut punch_tick = tokio::time::interval(Duration::from_millis(140));
+            let mut punch_tick = tokio::time::interval(Duration::from_millis(120));
             let ping_pkt = build_punch_packet(UDP_PKT_PUNCH_PING, tag);
             let pong_pkt = build_punch_packet(UDP_PKT_PUNCH_PONG, tag);
+            let mut tick_count: u32 = 0;
+            let mut sent_pkts: u32 = 0;
+            let mut recv_pkts: u32 = 0;
+            let mut matched_src: Option<SocketAddr> = None;
 
             while tokio::time::Instant::now() < deadline {
                 tokio::select! {
@@ -3441,15 +3773,34 @@ fn spawn_controlled_session(
                     _ = punch_tick.tick() => {
                         for cand in &parsed_cands {
                             udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                            sent_pkts = sent_pkts.saturating_add(1);
                         }
+                        if tick_count >= 3 {
+                            for cand in &extra_tier1 {
+                                udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                                sent_pkts = sent_pkts.saturating_add(1);
+                            }
+                        }
+                        if tick_count >= 6 {
+                            for cand in &extra_tier2 {
+                                udp_mux.send_to_addr(&ping_pkt, *cand).await;
+                                sent_pkts = sent_pkts.saturating_add(1);
+                            }
+                        }
+                        tick_count = tick_count.saturating_add(1);
                     }
                     Some((src, pkt)) = udp_rx.recv() => {
                         if pkt.len() >= 8 && pkt[0..2] == UDP_MAGIC {
+                            recv_pkts = recv_pkts.saturating_add(1);
                             if pkt[2] == UDP_PKT_PUNCH_PING {
                                 udp_mux.send_to_addr(&pong_pkt, src).await;
                                 udp_mux.send_to_addr(&ping_pkt, src).await;
+                                sent_pkts = sent_pkts.saturating_add(2);
                             } else if pkt[2] == UDP_PKT_PUNCH_PONG || pkt[2] == UDP_PKT_DATA_CHUNK {
                                 udp_mux.send_to_addr(&pong_pkt, src).await;
+                                udp_mux.send_to_addr(&pong_pkt, src).await;
+                                sent_pkts = sent_pkts.saturating_add(2);
+                                matched_src = Some(src);
                                 info!("Controlled P2P hole punch succeeded <- {}", src);
                                 established = Some(EstablishedTransport::P2p {
                                     peer_addr: src,
@@ -3462,6 +3813,28 @@ fn spawn_controlled_session(
                     }
                 }
             }
+
+            let elapsed_ms = punch_started.elapsed().as_millis();
+            if let Some(src) = matched_src {
+                host_punch_diag = format!(
+                    "[被控] P2P 直连成功 <- {src} | 耗时 {elapsed_ms}ms | 收/发 {recv_pkts}/{sent_pkts} 包"
+                );
+            } else {
+                let my_pub_disp = if my_pub_udp_snap.is_empty() {
+                    "未探测到"
+                } else {
+                    my_pub_udp_snap.as_str()
+                };
+                host_punch_diag = format!(
+                    "[被控] 打洞未成功回退中继 ({elapsed_ms}ms) | 本机公网UDP: {my_pub_disp} | 主控候选: {} | 收/发 {recv_pkts}/{sent_pkts}",
+                    format_cand_list(&parsed_cands)
+                );
+            }
+        }
+        {
+            let mut st = shared.lock().unwrap();
+            st.last_p2p_diag = host_punch_diag;
+            st.request_repaint();
         }
 
         if established.is_none() && !*stop_rx.borrow() {
@@ -3638,6 +4011,10 @@ fn poll_controlled_clipboard_sync(
     }
 }
 
+fn frame_interval_ms(fps: u8) -> u64 {
+    (1000 / (fps.clamp(15, 120) as u64)).max(8)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_controlled_host_loop(
     session_tag: u32,
@@ -3696,11 +4073,11 @@ async fn run_controlled_host_loop(
             udp_sock,
             mut udp_rx,
         } => {
-            // Non-relay P2P direct mode: unlock high frame rate (default 60 FPS, 16ms cadence)
-            const P2P_MAX_IN_FLIGHT_FRAMES: u32 = 3;
+            // P2P direct mode: default 60 FPS (supports up to 120 FPS via SetFrameRate)
+            const P2P_MAX_IN_FLIGHT_FRAMES: u32 = 4;
             let mut target_fps: u8 = 60;
             let mut frame_timer =
-                tokio::time::interval(Duration::from_millis((1000 / target_fps as u64).max(16)));
+                tokio::time::interval(Duration::from_millis(frame_interval_ms(target_fps)));
             frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let mut assembler = UdpChunkAssembler::new();
@@ -3865,8 +4242,9 @@ async fn run_controlled_host_loop(
                             }
                             if next_fps != target_fps {
                                 target_fps = next_fps;
-                                let ms = (1000 / target_fps.clamp(15, 60) as u64).max(16);
-                                frame_timer = tokio::time::interval(Duration::from_millis(ms));
+                                frame_timer = tokio::time::interval(Duration::from_millis(
+                                    frame_interval_ms(target_fps),
+                                ));
                                 frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             }
                         }
@@ -3875,9 +4253,11 @@ async fn run_controlled_host_loop(
             }
         }
         EstablishedTransport::Relay { stream } => {
-            const RELAY_MAX_IN_FLIGHT_FRAMES: u32 = 2;
-            let mut relay_fps: u8 = 22;
-            let mut frame_timer = tokio::time::interval(Duration::from_millis(45));
+            // Relay mode: unlock full frame rate matching P2P (default 60 FPS, up to 120 FPS via SetFrameRate)
+            const RELAY_MAX_IN_FLIGHT_FRAMES: u32 = 4;
+            let mut relay_fps: u8 = 60;
+            let mut frame_timer =
+                tokio::time::interval(Duration::from_millis(frame_interval_ms(relay_fps)));
             frame_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             let (mut r_read, mut r_write) = stream.into_split();
@@ -3963,14 +4343,14 @@ async fn run_controlled_host_loop(
                             break "主控端心跳超时".to_string();
                         }
                         let in_flight = last_sent_seq.saturating_sub(last_acked_seq);
-                        if in_flight >= 1 {
-                            quality_penalty = (quality_penalty + 2).min(24);
-                        } else if quality_penalty > 0 {
+                        if in_flight >= 3 {
+                            quality_penalty = (quality_penalty + 2).min(22);
+                        } else if in_flight == 0 && quality_penalty > 0 {
                             quality_penalty = quality_penalty.saturating_sub(1);
                         }
                         capture_pipe.set_quality_penalty(quality_penalty);
                         if in_flight >= RELAY_MAX_IN_FLIGHT_FRAMES
-                            && last_frame_sent_at.elapsed() < Duration::from_millis(1200)
+                            && last_frame_sent_at.elapsed() < Duration::from_millis(450)
                         {
                             continue;
                         }
@@ -4029,12 +4409,13 @@ async fn run_controlled_host_loop(
                             break "主控端已断开中继".to_string();
                         };
                         last_recv = Instant::now();
+                        let mut next_fps = relay_fps;
                         match process_controlled_command(
                             &enc_full,
                             &cipher,
                             last_owner_busy,
                             &mut preset,
-                            &mut relay_fps,
+                            &mut next_fps,
                             &mut force_keyframe,
                             &mut last_acked_seq,
                             &mut audio_enabled,
@@ -4048,6 +4429,14 @@ async fn run_controlled_host_loop(
                                 let _ = send_peer_msg_relay(&mut r_write, &cipher, 2, &reply).await;
                             }
                             ControlledAction::Closed(reason) => break reason,
+                        }
+                        if next_fps != relay_fps {
+                            relay_fps = next_fps;
+                            frame_timer = tokio::time::interval(Duration::from_millis(
+                                frame_interval_ms(relay_fps),
+                            ));
+                            frame_timer
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         }
                     }
                 }
@@ -4100,7 +4489,7 @@ fn process_controlled_command(
             ControlledAction::None
         }
         PeerMessage::SetFrameRate { max_fps } => {
-            *target_fps = max_fps.clamp(15, 60);
+            *target_fps = max_fps.clamp(15, 120);
             ControlledAction::None
         }
         PeerMessage::SetCursorOverlay { show_dot } => {
@@ -4391,5 +4780,90 @@ fn process_controlled_command(
             ControlledAction::None
         }
         _ => ControlledAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_shared_state() -> Arc<Mutex<SharedAppState>> {
+        Arc::new(Mutex::new(SharedAppState {
+            config: AppConfig::default(),
+            history: Vec::new(),
+            signal_connected: false,
+            server_impl: String::new(),
+            public_tcp_addr: String::new(),
+            public_udp_addr: String::new(),
+            local_udp_port: 0,
+            local_candidates: Vec::new(),
+            last_p2p_diag: String::new(),
+            online_peers: HashMap::new(),
+            account_devices: Vec::new(),
+            account_devices_loading: false,
+            toast_message: None,
+            connecting_hint: None,
+            auth_loading: false,
+            auth_error: None,
+            viewer: None,
+            incoming: None,
+            repaint_callback: None,
+        }))
+    }
+
+    #[tokio::test]
+    async fn udp_multiplexer_survives_icmp_port_unreachable_connreset() {
+        let mux = UdpMultiplexer::bind_new(dummy_shared_state())
+            .await
+            .expect("bind udp multiplexer");
+        let tag = session_tag_u32("test-connreset-survival");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        mux.routes.write().await.insert(tag, tx);
+
+        // Bind a temporary UDP port and immediately drop it to guarantee an unused local port
+        // that triggers Windows ICMP Port Unreachable -> WSAECONNRESET (10054) on recv_from().
+        let dead_port = {
+            let tmp = StdUdpSocket::bind("127.0.0.1:0").expect("bind temp");
+            tmp.local_addr().unwrap().port()
+        };
+        let dead_addr: SocketAddr = format!("127.0.0.1:{dead_port}").parse().unwrap();
+        let ping = build_punch_packet(UDP_PKT_PUNCH_PING, tag);
+        for _ in 0..3 {
+            mux.send_to_addr(&ping, dead_addr).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Now send a real PUNCH_PING from another local socket to the multiplexer.
+        // Before the fix, WSAECONNRESET killed the recv task so this timed out 100% on Windows.
+        let peer = UdpSocket::bind("127.0.0.1:0").await.expect("bind peer");
+        let mux_addr: SocketAddr = format!("127.0.0.1:{}", mux.local_port).parse().unwrap();
+        peer.send_to(&ping, mux_addr).await.expect("send ping");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("multiplexer recv loop must stay alive after WSAECONNRESET")
+            .expect("route channel open");
+        assert_eq!(received.1, ping);
+    }
+
+    #[test]
+    fn frame_interval_and_symmetric_nat_expansion() {
+        assert_eq!(frame_interval_ms(60), 16);
+        assert_eq!(frame_interval_ms(120), 8);
+        assert_eq!(frame_interval_ms(240), 8);
+
+        let cands: Vec<SocketAddr> = vec![
+            "192.168.1.10:50000".parse().unwrap(),
+            "127.0.0.1:50000".parse().unwrap(),
+            "203.0.113.9:40000".parse().unwrap(),
+        ];
+        let extra = expand_symmetric_nat_candidates(&cands, &[1, 2, 3, 4, -1, -2]);
+        assert!(extra.contains(&"203.0.113.9:40001".parse().unwrap()));
+        assert!(extra.contains(&"203.0.113.9:39999".parse().unwrap()));
+        assert!(!extra.iter().any(|a| a.ip().is_loopback()));
+        assert!(!extra.iter().any(|a| match a.ip() {
+            IpAddr::V4(v4) => v4.is_private(),
+            _ => false,
+        }));
     }
 }

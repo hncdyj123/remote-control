@@ -1,7 +1,7 @@
 name: rc_mobile
 description: RemoteControl Flutter mobile client (Android & iOS, controller-only) backed by Rust rc-core via C-ABI FFI.
 publish_to: "none"
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: ">=3.3.0 <4.0.0"

@@ -153,6 +153,8 @@ class RcMobileBindings {
             'rc_mobile_send_lock_screen'),
         _setQuality = lib.lookupFunction<_Uint8IntNative, _Uint8IntDart>(
             'rc_mobile_set_quality'),
+        _setLocalIps = lib.lookupFunction<_OneStrIntNative, _OneStrIntDart>(
+            'rc_mobile_set_local_ips'),
         _setFrameRate = lib.lookupFunction<_Uint8IntNative, _Uint8IntDart>(
             'rc_mobile_set_frame_rate'),
         _setCursorOverlay = lib.lookupFunction<_Int32IntNative, _Int32IntDart>(
@@ -221,6 +223,7 @@ class RcMobileBindings {
   final _NoArgIntDart _sendCtrlAltDel;
   final _NoArgIntDart _sendLockScreen;
   final _Uint8IntDart _setQuality;
+  final _OneStrIntDart _setLocalIps;
   final _Uint8IntDart _setFrameRate;
   final _Int32IntDart _setCursorOverlay;
   final _Int32IntDart _setMonitor;
@@ -374,6 +377,15 @@ class RcMobileBindings {
   int sendLockScreen() => _sendLockScreen();
 
   int setQuality(int presetIdx) => _setQuality(presetIdx);
+
+  int setLocalIps(String ipsCsv) {
+    final p = ipsCsv.toNativeUtf8();
+    try {
+      return _setLocalIps(p);
+    } finally {
+      malloc.free(p);
+    }
+  }
 
   int setFrameRate(int maxFps) => _setFrameRate(maxFps);
 

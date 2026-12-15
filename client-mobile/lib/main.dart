@@ -74,7 +74,7 @@ class _RemoteControlMobileAppState extends State<RemoteControlMobileApp> {
                 children: [
                   CircularProgressIndicator(),
                   SizedBox(height: 14),
-                  Text('正在启动 RemoteControl Rust 内核...'),
+                  Text('正在启动 灵犀控 Rust 内核...'),
                 ],
               ),
             ),
@@ -88,7 +88,7 @@ class _RemoteControlMobileAppState extends State<RemoteControlMobileApp> {
         }
 
         return MaterialApp(
-          title: 'RemoteControl',
+          title: '灵犀控',
           debugShowCheckedModeBanner: false,
           scaffoldMessengerKey: _messengerKey,
           themeMode: _controller.themeMode,

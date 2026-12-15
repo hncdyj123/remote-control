@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 struct MobileRuntime {
     shared: Arc<Mutex<SharedAppState>>,
     storage: Arc<StorageManager>,
+    host: Arc<ControllerOnlyHostPlatform>,
     clipboard: Arc<MemoryClipboardBridge>,
     cmd_tx: mpsc::UnboundedSender<UiCommand>,
     last_toast_text: Mutex<String>,
@@ -79,6 +80,7 @@ struct MobileViewerSnapshot {
     remote_loading: bool,
     remote_error: Option<String>,
     transfers: Vec<MobileTransferItem>,
+    p2p_diag: String,
 }
 
 #[derive(Serialize)]
@@ -104,6 +106,8 @@ struct MobileStateSnapshot {
     public_tcp_addr: String,
     public_udp_addr: String,
     local_udp_port: u16,
+    local_candidates: Vec<String>,
+    last_p2p_diag: String,
     connecting_hint: Option<String>,
     toast_message: Option<String>,
     toast_seq: u64,
@@ -193,6 +197,8 @@ pub extern "C" fn rc_mobile_init(
         public_tcp_addr: String::new(),
         public_udp_addr: String::new(),
         local_udp_port: 0,
+        local_candidates: Vec::new(),
+        last_p2p_diag: String::new(),
         online_peers: HashMap::new(),
         account_devices: Vec::new(),
         account_devices_loading: false,
@@ -222,13 +228,14 @@ pub extern "C" fn rc_mobile_init(
     let cmd_tx = spawn_network_engine(
         shared.clone(),
         storage.clone(),
-        host,
+        host.clone(),
         clipboard.clone(),
     );
 
     let rt = MobileRuntime {
         shared,
         storage,
+        host,
         clipboard,
         cmd_tx,
         last_toast_text: Mutex::new(String::new()),
@@ -328,6 +335,7 @@ pub extern "C" fn rc_mobile_get_state_json() -> *mut c_char {
                 remote_loading: v.file_manager.remote_loading,
                 remote_error: v.file_manager.remote_error.clone(),
                 transfers,
+                p2p_diag: v.p2p_diag.clone(),
             }
         });
 
@@ -354,6 +362,8 @@ pub extern "C" fn rc_mobile_get_state_json() -> *mut c_char {
             public_tcp_addr: st.public_tcp_addr.clone(),
             public_udp_addr: st.public_udp_addr.clone(),
             local_udp_port: st.local_udp_port,
+            local_candidates: st.local_candidates.clone(),
+            last_p2p_diag: st.last_p2p_diag.clone(),
             connecting_hint: st.connecting_hint.clone(),
             toast_message,
             toast_seq: rt.toast_seq.load(Ordering::Relaxed),
@@ -849,11 +859,27 @@ pub extern "C" fn rc_mobile_set_quality(preset_idx: u8) -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn rc_mobile_set_local_ips(ips_csv: *const c_char) -> i32 {
+    let Some(rt) = RUNTIME.get() else {
+        return -1;
+    };
+    let raw = unsafe { c_str_to_string(ips_csv) };
+    let ips: Vec<std::net::IpAddr> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .collect();
+    rt.host.set_local_ips(ips);
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn rc_mobile_set_frame_rate(max_fps: u8) -> i32 {
     let Some(rt) = RUNTIME.get() else {
         return -1;
     };
-    let clamped = max_fps.clamp(15, 60);
+    let clamped = max_fps.clamp(15, 120);
     match rt
         .cmd_tx
         .send(UiCommand::SendViewerMsg(PeerMessage::SetFrameRate {

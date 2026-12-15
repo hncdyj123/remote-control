@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,6 +107,10 @@ pub trait HostPlatform: Send + Sync + 'static {
     fn lock_screen(&self) -> Result<(), String> {
         Ok(())
     }
+    /// Enumerates all active non-loopback local interface IPs (physical Wi-Fi/Ethernet first).
+    fn enumerate_local_ips(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }
 
 struct NoopFrameCapturer;
@@ -124,6 +129,7 @@ impl FrameCapturer for NoopFrameCapturer {
 /// Incoming remote-control requests are rejected cleanly without touching OS host APIs.
 pub struct ControllerOnlyHostPlatform {
     os_label: String,
+    local_ips: Arc<Mutex<Vec<IpAddr>>>,
 }
 
 impl ControllerOnlyHostPlatform {
@@ -135,6 +141,13 @@ impl ControllerOnlyHostPlatform {
             } else {
                 label
             },
+            local_ips: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn set_local_ips(&self, ips: Vec<IpAddr>) {
+        if let Ok(mut guard) = self.local_ips.lock() {
+            *guard = ips;
         }
     }
 }
@@ -172,6 +185,13 @@ impl HostPlatform for ControllerOnlyHostPlatform {
 
     fn trigger_ctrl_alt_del(&self) -> Result<(), String> {
         Err("当前设备不支持被控".to_string())
+    }
+
+    fn enumerate_local_ips(&self) -> Vec<IpAddr> {
+        self.local_ips
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 }
 

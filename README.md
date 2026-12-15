@@ -133,8 +133,8 @@ Windows 下所有 PowerShell 脚本均提供同名 **`.bat` 快捷启动器**：
    - 或在**项目根目录 `remote-control/`** 推送 `v*` 标签自动触发并生成 GitHub Release：
      ```bash
      # 执行目录: 项目根目录 remote-control/
-     git tag -a v1.0.1 -m "Release v1.0.1"
-     git push origin v1.0.1
+     git tag -a v1.0.2 -m "Release v1.0.2"
+     git push origin v1.0.2
      ```
 2. **仅打包移动端（Android APK + iOS 无签名 IPA）**：
    - 在 GitHub 仓库打开 `Actions -> Build Mobile Apps (Android APK & iOS Unsigned IPA) -> Run workflow` 手动触发。

@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: "Release version (e.g. 1.0.1)"
+        description: "Release version (e.g. 1.0.2)"
         required: false
-        default: "1.0.1"
+        default: "1.0.2"
 
 env:
-  APP_VERSION: "1.0.1"
+  APP_VERSION: "1.0.2"
 
 permissions:
   contents: write
@@ -269,7 +269,7 @@ jobs:
           with plist_path.open("rb") as f:
               plist = plistlib.load(f)
           plist.setdefault("NSLocalNetworkUsageDescription", "用于局域网 P2P 发现与直连您的远程电脑")
-          plist.setdefault("CFBundleDisplayName", "RemoteControl")
+          plist["CFBundleDisplayName"] = "灵犀控"
           with plist_path.open("wb") as f:
               plistlib.dump(plist, f)
 
@@ -428,47 +428,47 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
-            > **全平台自动构建发布（v1.0.1） / All-Platform Automated Release (v1.0.1)**
+            > **全平台自动构建发布（v1.0.2） / All-Platform Automated Release (v1.0.2)**
             > 包含 Windows 桌面端、Android APK、iOS 无签名 IPA、Linux Rust 服务端与 Linux Java 服务端（所有端协议 100% 互通）。
             > Includes Windows Desktop, Android APK, iOS Unsigned IPA, Linux Rust Server, and Linux Java 21 Server (100% protocol-compatible).
 
             ---
 
-            ## v1.0.1 功能优化说明（中文）
+            ## v1.0.2 功能优化与修复说明（中文）
 
-            ### 手机端（Android / iOS）
-            - **控制条布局精简与横屏居中**：底部控制条调整为高频 6 键（`触控板/直触`、`输入`、`右键`、`快捷键`、`传剪贴板`、`拖拽锁`），横屏模式下自动居中紧凑排布；画质切换（`1080P` 等）移至顶部状态栏。
-            - **右下角吸附飞梭滚轮**：新增右下角贴边小鼠标按钮（支持上下拖动调整吸附高度），点开为圆形飞梭滚轮——**顺时针划圈下滚、逆时针划圈上滚**（支持轻点上下单格微调），中心为「中键」，右上角 `×` 收起，支持自由拖动位置及轻点空白自动收起。
-            - **直接呼出键盘实时直输**：点击「输入」直接拉起手机系统软键盘实时同步打字、退格与回车（取消旧版半屏发送弹窗，内置零宽哨兵退格与中文输入法组合态防乱发）。
-            - **双指焦点缩放与光标去重**：双指缩放改为围绕双指焦点平滑放大；触控板模式自动隐藏被控端内置红点，消除双光标重叠。
-            - **手机端双向文件传输**：顶部菜单新增 📁 入口，复用 ARQ 可靠传输协议，支持浏览远端电脑目录下载到手机，以及手机本地文件上传至远端电脑，实时显示进度与取消。
-            - **多屏切换与远程声音回传**：顶部菜单支持多显示器一键切换（主屏 / 副屏 / 合并全屏）以及远程系统声音开关（Android 原生 `AudioTrack` 低延迟播放）。
-            - **零拷贝帧移交与弱网自动重连**：FFI 视频帧改为零拷贝视图直喂解码，降低内存拷贝开销；Wi-Fi / 5G 切网或瞬断时保留最后一帧画面并自动重连（最多 5 次），不再直接退回首页。
+            ### 1. UDP P2P 打洞穿透率全面增强 & 致命 Bug 修复
+            - **修复 Windows `WSAECONNRESET (10054)` 导致打洞必败的致命 Bug**：修复此前向不可达候选端口发包触发 ICMP 端口不可达时，`UdpMultiplexer` 接收协程直接退出导致整个进程永久无法收包的严重缺陷。
+            - **全网卡真实局域网 IP 枚举**：Windows 端通过 `GetAdaptersAddresses`、Android/iOS 端通过 `NetworkInterface.list()` 枚举所有活跃物理网卡 IP，自动降权 Clash/Mihomo TUN、VMware、Hyper-V、Tailscale 等虚拟网卡，彻底解决开代理/虚拟网卡时同局域网无法直连的问题。
+            - **首包探测竞态修复 & 对称 NAT 邻近端口探测**：收到 `RegisterAck` 后按 `0 / 300 / 900ms` 连发 3 次 UDP 探测，建连前后即时刷新 NAT 映射，并新增分级邻近端口探测（`±1..±4`、`+5..+12`）提升顺序型对称 NAT 穿透率。
+            - **全端打洞诊断信息可视化**：电脑端「网络诊断信息」/ 远控徽标悬停、手机端「设置」与远控画质面板均实时展示公网 UDP 映射、本机候选地址与详细打洞诊断（直连路径/耗时，或回退原因与收发包统计）。
 
-            ### 电脑端（Windows）与核心引擎
-            - **全屏系统组合键透传与一键开关**：全屏模式下通过 `WH_KEYBOARD_LL` 低级钩子拦截 **`Win` + 组合键**（`Win+D` / `Win+E` / `Win+R` / `Win+Shift+S` 等）、**`Alt+Tab`** 切换远端窗口，并将 **`Win+L`** 映射为远端锁屏指令（不误锁本机）；全屏悬浮条新增「系统键:远端 / 本机」切换开关，切出焦点或退出全屏自动防卡键释放。
-            - **DXGI 桌面复制硬件抓取与自适应码率**：单屏优先使用 Windows DXGI Desktop Duplication（静态画面零拷贝跳过），安全桌面/合并双屏自动无缝回退多屏 GDI；新增拥塞自适应画质调节与实时码率显示。
-            - **多显示器与远程系统声音**：被控端通过 `EnumDisplayMonitors` 枚举全屏并支持虚拟桌面精准指针映射；内置纯 Rust 4:1 IMA-ADPCM 音频编解码、Windows WASAPI Loopback 系统声音采集与桌面端 `waveOut` 播放。
-            - **桌面端弱网自动重连**：与手机端一致，网络抖动断线时保留画面并在顶部显示自动重连提示条。
+            ### 2. 中继模式帧率全面放开（最高 120 FPS）
+            - **解除中继 22 FPS 上限**：中继模式默认帧率提升至 **60 FPS**，动态上限放开至 **120 FPS**，并修复此前中继分支收到 `SetFrameRate` 未重建帧定时器的 Bug；同步放宽中继在途帧窗口与拥塞降质阈值。
+            - **双端工具栏全面开放帧率切换**：Windows 桌面端移除“仅 P2P 显示帧率按钮”的限制，支持 `30 / 60 / 120 帧` 切换；手机端支持 `15 / 30 / 45 / 60 / 90 / 120 FPS` 切换，并将渲染帧拉取周期提速至 `8ms`。
+
+            ### 3. 移动端设置页细节优化与文档完善
+            - **修复主题切换文字折行**：关闭 `SegmentedButton` 勾选图标并套用 `FittedBox`，选中「跟随系统」时在窄屏与大字体下均保持单行不折行、不截断。
+            - **精简本机与账号信息卡片**：移除与下方配置重复的「服务器端口」行，新增 UDP 映射与最近打洞诊断展示。
+            - **仓库脚本与文档**：新增 4 个 Windows `.bat` 一键快捷脚本并完善中英文构建目录说明。
 
             ---
 
-            ## What's New in v1.0.1 (English)
+            ## What's New in v1.0.2 (English)
 
-            ### Mobile Clients (Android / iOS)
-            - **Streamlined Bottom Control Bar & Centered Landscape Layout**: Bottom toolbar reorganized into 6 core actions (`Trackpad/Direct`, `Input`, `Right Click`, `Shortcuts`, `Send Clipboard`, `Drag Lock`), centered cleanly in landscape; quality selector (`1080P`, etc.) moved to the top status bar.
-            - **Edge-Docked Rotary Scroll Wheel**: Docked bottom-right floating mouse handle expands into a circular jog-wheel—**spin clockwise to scroll down, counter-clockwise to scroll up** (with top/bottom micro-step tap), **Middle Click** in the center, **`×`** to collapse, freely draggable, and auto-collapses when tapping blank canvas.
-            - **Direct Live Keyboard Input**: Tapping `Input` directly brings up the native soft keyboard with real-time streaming input, backspace (zero-width sentinel), and Enter—no modal or Send button, with CJK IME composing protection.
-            - **Focal-Point Pinch Zoom & Cursor Deduplication**: Pinch zoom now anchors around your fingers' focal point; trackpad mode automatically hides the remote built-in red dot to prevent double cursors.
-            - **Bidirectional Mobile File Transfer**: New folder button in the top bar powered by the shared ARQ engine—browse remote PC drives/folders to download files, or upload local phone files with live progress and cancellation.
-            - **Multi-Monitor Switcher & Remote Audio**: Switch between remote displays (Monitor 1 / Monitor 2 / Combined) and toggle remote PC system audio loopback (native Android `AudioTrack` playback) right from the top HUD.
-            - **Zero-Copy Frame Borrow & Weak-Network Auto-Reconnect**: Eliminates intermediate full-frame Dart heap copies in FFI video intake; transient Wi-Fi/5G drops now preserve the remote screen and automatically reconnect up to 5 times.
+            ### 1. Major UDP P2P Hole-Punching Fixes & Penetration Upgrades
+            - **Fixed Fatal Windows `WSAECONNRESET (10054)` UDP Bug**: Previously, sending a punch packet to any unreachable port triggered Windows ICMP Port Unreachable and terminated the `UdpMultiplexer` receive loop permanently. The loop now safely ignores transient per-packet socket resets (verified by a new Windows regression test).
+            - **Full Physical NIC Local IP Enumeration**: Windows now enumerates all active interfaces via Win32 `GetAdaptersAddresses` and Android/iOS via Dart `NetworkInterface.list()`, deprioritizing virtual/TUN adapters (Clash/Mihomo, VMware, Hyper-V, Tailscale) so real LAN IPs are always advertised first.
+            - **Reliable Burst NAT Probing & Tiered Symmetric-NAT Probing**: Eliminated the pre-register probe race with a `0 / 300 / 900ms` post-`RegisterAck` probe burst, pre-connect NAT refresh, and tiered nearby-port probing (`±1..±4`, `+5..+12`) for sequential symmetric NATs.
+            - **Live P2P Diagnostics Across Desktop & Mobile**: Displays public UDP reflection status, discovered local candidates, and detailed per-session hole-punch diagnostics (matched address/latency or fallback reason & packet counters) in settings and viewer HUDs.
 
-            ### Windows Desktop Client & Core Engine
-            - **Fullscreen System Hotkey Passthrough + Toggle**: Uses `WH_KEYBOARD_LL` in fullscreen mode to forward **`Win` + combos** (`Win+D`, `Win+E`, `Win+R`, `Win+Shift+S`, etc.), **`Alt+Tab`** window switching, and **`Win+L`** (via dedicated `LockScreen` command) to the controlled PC without triggering local OS hotkeys, with a toolbar toggle and automatic anti-stuck-key release on focus loss.
-            - **DXGI Desktop Duplication & Adaptive Bitrate**: Hardware-accelerated DXGI capture for single monitors with automatic fallback to multi-monitor GDI / Winlogon secure desktop, plus congestion-aware quality adaptation and live bitrate telemetry.
-            - **Multi-Monitor & Remote System Audio**: Full `EnumDisplayMonitors` enumeration with `MOUSEEVENTF_VIRTUALDESK` pointer mapping, plus pure-Rust 4:1 IMA-ADPCM audio codec, Windows WASAPI Loopback capture, and `waveOut` desktop playback.
-            - **Desktop Weak-Network Auto-Reconnect**: Preserves the viewer window and last frame with a top reconnect banner during transient network interruptions.
+            ### 2. Full Relay Mode Frame-Rate Unlock (Up to 120 FPS)
+            - **Removed 22 FPS Relay Cap**: Raised default relay cadence from `22 FPS` to **`60 FPS`** (up to **`120 FPS`** via `SetFrameRate`), fixed a bug where `SetFrameRate` did not rebuild the relay `frame_timer`, and widened in-flight frame pipelining & congestion thresholds.
+            - **FPS Controls Enabled in Both P2P & Relay**: Desktop viewer now always shows the `30 / 60 / 120 FPS` toggle regardless of link mode; mobile quality sheet offers `15 / 30 / 45 / 60 / 90 / 120 FPS` with an upgraded `8ms` frame polling cadence.
+
+            ### 3. Mobile Settings Polish & Developer Experience
+            - **Fixed Theme Selector Wrapping**: Disabled `SegmentedButton` checkmarks and wrapped labels in `FittedBox(fit: BoxFit.scaleDown)` so `跟随系统` stays cleanly single-line on all screen widths and font scales.
+            - **Cleaner Mobile Settings**: Removed the redundant server ports row from Account Info while surfacing live UDP mapping & P2P diagnostics.
+            - **Windows `.bat` Script Launchers & Detailed Docs**: Added double-click `.bat` wrappers for all PowerShell build/demo scripts and documented exact working directories in `README.md`.
 
             ---
 
@@ -476,22 +476,22 @@ jobs:
 
             ### 1. 产物清单
             - **Windows 桌面客户端（控/被控二合一）**
-              - `RemoteControl-Setup-1.0.1-x64.exe`：图形化安装程序（**推荐**，自动注册锁屏/UAC 后台服务）
-              - `RemoteControl-1.0.1-x64.msi`：Windows Installer 标准安装包
-              - `rc-client-1.0.1-x64-portable.exe`：免安装单文件便携版
+              - `RemoteControl-Setup-1.0.2-x64.exe`：图形化安装程序（**推荐**，自动注册锁屏/UAC 后台服务）
+              - `RemoteControl-1.0.2-x64.msi`：Windows Installer 标准安装包
+              - `rc-client-1.0.2-x64-portable.exe`：免安装单文件便携版
             - **Android 主控端（手机控电脑，永久有效）**
-              - `RemoteControl-1.0.1-android-arm64-v8a.apk`：64 位安装包（绝大多数现代手机选此包）
-              - `RemoteControl-1.0.1-android-armeabi-v7a.apk`：旧款 32 位设备安装包
+              - `RemoteControl-1.0.2-android-arm64-v8a.apk`：64 位安装包（绝大多数现代手机选此包）
+              - `RemoteControl-1.0.2-android-armeabi-v7a.apk`：旧款 32 位设备安装包
             - **iOS 主控端（手机控电脑，无需 $99 开发者账号）**
-              - `RemoteControl-1.0.1-ios-unsigned.ipa`：arm64 无签名包（配合免费 Apple ID 自签安装）
+              - `RemoteControl-1.0.2-ios-unsigned.ipa`：arm64 无签名包（配合免费 Apple ID 自签安装）
             - **Linux 信令与中继服务端（二选一，协议完全互通）**
               - `rc-server-rust-linux-amd64.tar.gz`：Rust 静态编译零依赖版（推荐轻量 VPS）
               - `rc-server-java-linux.tar.gz`：Java 21 Spring Boot + Netty 版
             - **校验文件**：`SHA256SUMS.txt`
 
             ### 2. Android 安装方法
-            1. 下载 `RemoteControl-1.0.1-android-arm64-v8a.apk`（若旧设备提示不兼容，改用 `armeabi-v7a`）。
-            2. 在手机上直接点击 `.apk` 安装，按系统提示允许**“安装未知来源应用”**（或通过电脑执行 `adb install -r RemoteControl-1.0.1-android-arm64-v8a.apk`）。
+            1. 下载 `RemoteControl-1.0.2-android-arm64-v8a.apk`（若旧设备提示不兼容，改用 `armeabi-v7a`）。
+            2. 在手机上直接点击 `.apk` 安装，按系统提示允许**“安装未知来源应用”**（或通过电脑执行 `adb install -r RemoteControl-1.0.2-android-arm64-v8a.apk`）。
             3. 打开应用，输入服务器地址、认证端口（默认 `21115`）及账号密码登录即可使用，**永久有效无需续签**。
 
             ### 3. iOS 安装方法（支持 iOS 17 / 18 / 26 / 27+ 高版本）
@@ -499,9 +499,9 @@ jobs:
             - **方案 A：Windows / macOS + Sideloadly（推荐，最稳妥）**
               1. 安装 [Sideloadly](https://sideloadly.io/)；Windows 需安装 **Apple 官网独立版 iTunes 与 iCloud**（勿装微软商店版）并登录一次 iCloud。
               2. USB 连接 iPhone 并点击“信任此电脑”。在 Sideloadly 展开 `Advanced Options`，将 `Anisette Option` 设为 **Local Anisette**（防止远程验证超时）。
-              3. 拖入 `RemoteControl-1.0.1-ios-unsigned.ipa`，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 自动续签），点击 **Start** 完成安装。
+              3. 拖入 `RemoteControl-1.0.2-ios-unsigned.ipa`，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 自动续签），点击 **Start** 完成安装。
             - **方案 B：SideStore（脱离电脑手机端无线续签）**
-              - 首次用电脑装好 [SideStore](https://sidestore.io/) 后，把 `RemoteControl-1.0.1-ios-unsigned.ipa` 导入 SideStore，开启 `LocalDevVPN` 即可直接在手机端续签。（若 `iLoader` 报 `tls handshake eof`，请开启代理 TUN 模式切换 Anisette v3 服务器或改用方案 A。）
+              - 首次用电脑装好 [SideStore](https://sidestore.io/) 后，把 `RemoteControl-1.0.2-ios-unsigned.ipa` 导入 SideStore，开启 `LocalDevVPN` 即可直接在手机端续签。（若 `iLoader` 报 `tls handshake eof`，请开启代理 TUN 模式切换 Anisette v3 服务器或改用方案 A。）
             - **方案 C：TrollStore（仅旧版 iOS 14.0–16.6.1 / 部分 17.0）**
               - 直接将 `.ipa` 导入巨魔永久免签安装，无需 Apple ID。
             - **首次启动必做（高版本 iOS）**：
@@ -521,22 +521,22 @@ jobs:
 
             ### 1. Release Assets
             - **Windows Desktop Client (Controller + Controlled 2-in-1)**
-              - `RemoteControl-Setup-1.0.1-x64.exe`: GUI installer (**Recommended**, auto-registers lock-screen/UAC helper service)
-              - `RemoteControl-1.0.1-x64.msi`: Standard Windows Installer package
-              - `rc-client-1.0.1-x64-portable.exe`: Standalone portable executable
+              - `RemoteControl-Setup-1.0.2-x64.exe`: GUI installer (**Recommended**, auto-registers lock-screen/UAC helper service)
+              - `RemoteControl-1.0.2-x64.msi`: Standard Windows Installer package
+              - `rc-client-1.0.2-x64-portable.exe`: Standalone portable executable
             - **Android Controller (Mobile-to-PC, permanent)**
-              - `RemoteControl-1.0.1-android-arm64-v8a.apk`: 64-bit APK (for almost all modern Android devices)
-              - `RemoteControl-1.0.1-android-armeabi-v7a.apk`: 32-bit APK (for legacy devices)
+              - `RemoteControl-1.0.2-android-arm64-v8a.apk`: 64-bit APK (for almost all modern Android devices)
+              - `RemoteControl-1.0.2-android-armeabi-v7a.apk`: 32-bit APK (for legacy devices)
             - **iOS Controller (Mobile-to-PC, no $99 Apple Developer account required)**
-              - `RemoteControl-1.0.1-ios-unsigned.ipa`: arm64 unsigned IPA for free Apple ID sideloading
+              - `RemoteControl-1.0.2-ios-unsigned.ipa`: arm64 unsigned IPA for free Apple ID sideloading
             - **Linux Signaling & Relay Servers (choose either; 100% protocol-compatible)**
               - `rc-server-rust-linux-amd64.tar.gz`: Zero-dependency static musl binary (ideal for lightweight VPS)
               - `rc-server-java-linux.tar.gz`: Java 21 Spring Boot + Netty server package
             - **Checksums**: `SHA256SUMS.txt`
 
             ### 2. Android Installation
-            1. Download `RemoteControl-1.0.1-android-arm64-v8a.apk` (use `armeabi-v7a` only if your device is 32-bit).
-            2. Tap the `.apk` on your phone and allow **Install unknown apps** when prompted (or install via `adb install -r RemoteControl-1.0.1-android-arm64-v8a.apk`).
+            1. Download `RemoteControl-1.0.2-android-arm64-v8a.apk` (use `armeabi-v7a` only if your device is 32-bit).
+            2. Tap the `.apk` on your phone and allow **Install unknown apps** when prompted (or install via `adb install -r RemoteControl-1.0.2-android-arm64-v8a.apk`).
             3. Launch the app and sign in with your server host, auth port (default `21115`), and credentials. No periodic re-signing is required.
 
             ### 3. iOS Installation (iOS 17 / 18 / 26 / 27+ Supported)
@@ -544,9 +544,9 @@ jobs:
             - **Option A: Sideloadly on Windows / macOS (Recommended)**
               1. Install [Sideloadly](https://sideloadly.io/). On Windows, install the **standalone (non-Microsoft Store) iTunes & iCloud** from Apple and sign in to iCloud once.
               2. Connect your iPhone via USB and tap **Trust This Computer**. In Sideloadly, open `Advanced Options` and set `Anisette Option` to **Local Anisette** to avoid remote server timeouts.
-              3. Drag `RemoteControl-1.0.1-ios-unsigned.ipa` into Sideloadly, enter a free Apple ID, check `Automatically refresh` (Wi-Fi auto-renew), and click **Start**.
+              3. Drag `RemoteControl-1.0.2-ios-unsigned.ipa` into Sideloadly, enter a free Apple ID, check `Automatically refresh` (Wi-Fi auto-renew), and click **Start**.
             - **Option B: SideStore (PC-free wireless refresh)**
-              - After initial setup of [SideStore](https://sidestore.io/) via PC, import `RemoteControl-1.0.1-ios-unsigned.ipa` on your iPhone and enable `LocalDevVPN` to refresh directly on-device. (If `iLoader` fails with `tls handshake eof`, enable TUN mode on your proxy and switch Anisette v3 servers, or use Option A.)
+              - After initial setup of [SideStore](https://sidestore.io/) via PC, import `RemoteControl-1.0.2-ios-unsigned.ipa` on your iPhone and enable `LocalDevVPN` to refresh directly on-device. (If `iLoader` fails with `tls handshake eof`, enable TUN mode on your proxy and switch Anisette v3 servers, or use Option A.)
             - **Option C: TrollStore (Legacy iOS 14.0–16.6.1 / select 17.0)**
               - Import the unsigned `.ipa` directly into TrollStore for permanent installation without an Apple ID.
             - **First-Launch Steps (Modern iOS)**:

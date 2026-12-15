@@ -196,7 +196,7 @@ mod imp {
                 let _ = PostMessageW(tray_hwnd, WM_SHOW_EXISTING_INSTANCE, 0, 0);
                 return;
             }
-            let wide_main = to_wide_null("远程控制");
+            let wide_main = to_wide_null("灵犀控");
             let main_hwnd = FindWindowW(std::ptr::null(), wide_main.as_ptr());
             if !main_hwnd.is_null() {
                 native_show_window(main_hwnd as isize);
@@ -256,11 +256,11 @@ mod imp {
                 } else {
                     normal_icon
                 };
-                let tip = format!("远程控制 - 正在被 {} 控制", ctrl_name);
+                let tip = format!("灵犀控 - 正在被 {} 控制", ctrl_name);
                 copy_wide_into(&mut nid.szTip, &tip);
                 if show_balloon {
                     nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
-                    copy_wide_into(&mut nid.szInfoTitle, "远程控制提醒");
+                    copy_wide_into(&mut nid.szInfoTitle, "灵犀控提醒");
                     let info_msg = format!(
                         "本机正在被「{}」远程控制（{}），可通过托盘右键菜单随时断开。",
                         ctrl_name, mode_lbl
@@ -348,7 +348,7 @@ mod imp {
         let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title == "远程控制" {
+            if title == "灵犀控" {
                 let out_ptr = lparam as *mut isize;
                 *out_ptr = hwnd as isize;
                 return 0;

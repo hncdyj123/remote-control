@@ -53,6 +53,7 @@ int32_t rc_mobile_send_text_input(const char *text);
 int32_t rc_mobile_send_ctrl_alt_del(void);
 int32_t rc_mobile_send_lock_screen(void);
 int32_t rc_mobile_set_quality(uint8_t preset_idx);
+int32_t rc_mobile_set_local_ips(const char *ips_csv);
 int32_t rc_mobile_set_frame_rate(uint8_t max_fps);
 int32_t rc_mobile_set_cursor_overlay(int32_t show_dot);
 int32_t rc_mobile_set_monitor(int32_t monitor_index);

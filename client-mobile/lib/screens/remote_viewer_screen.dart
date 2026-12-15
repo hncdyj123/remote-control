@@ -48,6 +48,9 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   );
   final FocusNode _liveImeFocus = FocusNode();
 
+  // Target max FPS (applies to both P2P and Relay modes)
+  int _selectedMaxFps = 60;
+
   // Sticky modifier key states
   bool _modCtrl = false;
   bool _modAlt = false;
@@ -492,6 +495,29 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                 ],
               ),
+              if (viewer != null && viewer.p2pDiag.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: (viewer.linkMode == 'p2p'
+                            ? Colors.green
+                            : Colors.orange)
+                        .withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '打洞诊断：${viewer.p2pDiag}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: viewer.linkMode == 'p2p'
+                          ? Colors.green.shade700
+                          : Colors.orange.shade800,
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               const Text('画面分辨率 / 压缩质量', style: TextStyle(fontSize: 13)),
               const SizedBox(height: 8),
@@ -511,17 +537,20 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                 }).toList(),
               ),
               const SizedBox(height: 16),
-              const Text('P2P 目标帧率上限', style: TextStyle(fontSize: 13)),
+              const Text('目标帧率上限（P2P / 中继均生效）', style: TextStyle(fontSize: 13)),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 8,
-                children: [15, 30, 45, 60].map((fps) {
-                  return OutlinedButton(
-                    onPressed: () {
+                runSpacing: 8,
+                children: [15, 30, 45, 60, 90, 120].map((fps) {
+                  return ChoiceChip(
+                    label: Text('$fps FPS'),
+                    selected: _selectedMaxFps == fps,
+                    onSelected: (_) {
+                      setState(() => _selectedMaxFps = fps);
                       widget.controller.setFrameRate(fps);
                       Navigator.pop(ctx);
                     },
-                    child: Text('$fps FPS'),
                   );
                 }).toList(),
               ),

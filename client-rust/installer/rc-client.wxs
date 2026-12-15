@@ -1,16 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*"
-           Name="RemoteControl"
+           Name="灵犀控"
            Language="1033"
+           Codepage="65001"
            Version="$(var.ProductVersion)"
-           Manufacturer="RemoteControl"
+           Manufacturer="灵犀控"
            UpgradeCode="B8E6D7B2-6E9D-4F62-9A61-7D9C2E3F4A18">
     <Package InstallerVersion="500"
              Compressed="yes"
              InstallScope="perMachine"
              Platform="x64"
-             Description="RemoteControl 2-in-1 Desktop Client Installer" />
+             SummaryCodepage="65001"
+             Description="灵犀控 桌面客户端安装包" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of RemoteControl is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -27,7 +29,7 @@
                Event="DoAction"
                Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
     </UI>
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch RemoteControl" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="启动 灵犀控" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WixShellExecTarget" Value="[#RcClientExe]" />
     <CustomAction Id="LaunchApplication"
@@ -35,7 +37,7 @@
                   DllEntry="WixShellExec"
                   Impersonate="yes" />
 
-    <Feature Id="ProductFeature" Title="RemoteControl" Level="1">
+    <Feature Id="ProductFeature" Title="灵犀控" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentRef Id="ApplicationShortcut" />
       <ComponentRef Id="DesktopShortcut" />
@@ -46,7 +48,7 @@
         <Directory Id="INSTALLFOLDER" Name="RemoteControl" />
       </Directory>
       <Directory Id="ProgramMenuFolder">
-        <Directory Id="ApplicationProgramsFolder" Name="RemoteControl" />
+        <Directory Id="ApplicationProgramsFolder" Name="灵犀控" />
       </Directory>
       <Directory Id="DesktopFolder" Name="Desktop" />
     </Directory>
@@ -78,8 +80,8 @@
     <DirectoryRef Id="ApplicationProgramsFolder">
       <Component Id="ApplicationShortcut" Guid="E45B9C21-2A7F-4D63-8C19-6A4E2F8B5C43" Win64="yes">
         <Shortcut Id="ApplicationStartMenuShortcut"
-                  Name="RemoteControl"
-                  Description="RemoteControl 2-in-1 Desktop Client"
+                  Name="灵犀控"
+                  Description="灵犀控 桌面客户端"
                   Target="[#RcClientExe]"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="AppIcon.ico" />
@@ -96,8 +98,8 @@
     <DirectoryRef Id="DesktopFolder">
       <Component Id="DesktopShortcut" Guid="F78D3E12-9C4A-4B52-9E28-3B7D5A1C6E54" Win64="yes">
         <Shortcut Id="ApplicationDesktopShortcut"
-                  Name="RemoteControl"
-                  Description="RemoteControl 2-in-1 Desktop Client"
+                  Name="灵犀控"
+                  Description="灵犀控 桌面客户端"
                   Target="[#RcClientExe]"
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="AppIcon.ico" />

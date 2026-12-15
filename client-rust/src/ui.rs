@@ -207,7 +207,7 @@ pub struct RemoteControlApp {
     viewer_fs_fill_screen: bool,
     viewer_fs_sys_keys_enabled: bool,
     viewer_mods: (bool, bool, bool),
-    viewer_p2p_max_fps: u8,
+    viewer_max_fps: u8,
     audio_player: WaveOutAudioPlayer,
     fm_window_open: bool,
     fm_local_path: String,
@@ -277,7 +277,7 @@ impl RemoteControlApp {
 
         apply_egui_theme(&cc.egui_ctx, ThemePalette::from_mode(theme));
 
-        let tray = TrayController::start(format!("远程控制 - 本机识别码: {my_id_fmt}"));
+        let tray = TrayController::start(format!("灵犀控 - 本机识别码: {my_id_fmt}"));
         tray.attach_egui_ctx(cc.egui_ctx.clone());
         {
             let shared_for_copy = shared.clone();
@@ -346,7 +346,7 @@ impl RemoteControlApp {
             viewer_fs_fill_screen: true,
             viewer_fs_sys_keys_enabled: true,
             viewer_mods: (false, false, false),
-            viewer_p2p_max_fps: 60,
+            viewer_max_fps: 60,
             audio_player: WaveOutAudioPlayer::new(),
             fm_window_open: false,
             fm_local_path: default_download_dir().to_string_lossy().to_string(),
@@ -705,7 +705,7 @@ impl RemoteControlApp {
                     ui.horizontal(|ui| {
                         ui.add_space(pad_x);
                         ui.label(
-                            RichText::new("RemoteControl")
+                            RichText::new("灵犀控")
                                 .size(22.0)
                                 .strong()
                                 .color(p.text_primary),
@@ -1013,7 +1013,7 @@ impl RemoteControlApp {
         ui.painter().text(
             Pos2::new(drag_rect.min.x + 16.0, drag_rect.center().y),
             Align2::LEFT_CENTER,
-            "远程控制",
+            "灵犀控",
             FontId::proportional(12.5),
             p.text_secondary,
         );
@@ -2883,7 +2883,17 @@ impl RemoteControlApp {
     }
 
     fn render_settings_network(&mut self, ui: &mut Ui, p: ThemePalette) {
-        let (sig_ok, srv_impl, pub_tcp, pub_udp, local_udp, mut force_relay, mut quality) = {
+        let (
+            sig_ok,
+            srv_impl,
+            pub_tcp,
+            pub_udp,
+            local_udp,
+            local_cands,
+            last_p2p_diag,
+            mut force_relay,
+            mut quality,
+        ) = {
             let st = self.shared.lock().unwrap();
             (
                 st.signal_connected,
@@ -2891,6 +2901,8 @@ impl RemoteControlApp {
                 st.public_tcp_addr.clone(),
                 st.public_udp_addr.clone(),
                 st.local_udp_port,
+                st.local_candidates.clone(),
+                st.last_p2p_diag.clone(),
                 st.config.force_relay,
                 st.config.quality_preset,
             )
@@ -3073,11 +3085,42 @@ impl RemoteControlApp {
                             RichText::new(format!(
                                 "观测 TCP 地址：{}    |    观测 NAT UDP：{}",
                                 if pub_tcp.is_empty() { "-" } else { &pub_tcp },
-                                if pub_udp.is_empty() { "-" } else { &pub_udp }
+                                if pub_udp.is_empty() {
+                                    "未探测到（请检查 UDP 21116 或代理设置）"
+                                } else {
+                                    &pub_udp
+                                }
                             ))
                             .size(11.5)
-                            .color(p.text_secondary),
+                            .color(if pub_udp.is_empty() && sig_ok {
+                                Color32::from_rgb(217, 119, 6)
+                            } else {
+                                p.text_secondary
+                            }),
                         );
+                        ui.add_space(2.0);
+                        let cands_txt = if local_cands.is_empty() {
+                            "-".to_string()
+                        } else {
+                            local_cands.join(", ")
+                        };
+                        ui.label(
+                            RichText::new(format!("本机候选地址：{cands_txt}"))
+                                .size(11.0)
+                                .color(p.text_secondary),
+                        );
+                        if !last_p2p_diag.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("最近打洞诊断：{last_p2p_diag}"))
+                                    .size(11.0)
+                                    .color(if last_p2p_diag.contains("P2P 直连成功") {
+                                        Color32::from_rgb(22, 163, 74)
+                                    } else {
+                                        Color32::from_rgb(217, 119, 6)
+                                    }),
+                            );
+                        }
                     });
             });
     }
@@ -3465,7 +3508,7 @@ impl RemoteControlApp {
                 self.viewer_fs_toolbar_expanded = false;
                 self.viewer_fs_toolbar_leave_at = None;
                 self.viewer_mods = (false, false, false);
-                self.viewer_p2p_max_fps = 60;
+                self.viewer_max_fps = 60;
                 return;
             };
             let audio_chunks: Vec<Vec<i16>> = if v.audio_enabled {
@@ -4131,9 +4174,20 @@ impl RemoteControlApp {
                 LinkMode::TcpRelay => ("中继转发".to_string(), Color32::from_rgb(96, 165, 250)),
                 LinkMode::Negotiating => (status_text.to_string(), Color32::from_rgb(251, 191, 36)),
             };
+            let p2p_diag_tip = self
+                .shared
+                .lock()
+                .unwrap()
+                .viewer
+                .as_ref()
+                .map(|v| v.p2p_diag.clone())
+                .unwrap_or_default();
             let (drect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
             ui.painter().circle_filled(drect.center(), 3.5, badge_col);
-            ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+            let badge_resp = ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+            if !p2p_diag_tip.is_empty() {
+                badge_resp.on_hover_text(p2p_diag_tip);
+            }
             let bw_txt = if bitrate_kbps >= 1000 {
                 format!("{:.1}Mbps", bitrate_kbps as f32 / 1000.0)
             } else {
@@ -4222,7 +4276,7 @@ impl RemoteControlApp {
         &mut self,
         ui: &mut Ui,
         is_fullscreen_floating: bool,
-        link_mode: &LinkMode,
+        _link_mode: &LinkMode,
         cur_preset: ImageQualityPreset,
         monitors: &[MonitorInfo],
         active_monitor: i32,
@@ -4232,29 +4286,32 @@ impl RemoteControlApp {
         close_viewer: &mut bool,
         collapse_fs_toolbar_now: &mut bool,
     ) {
-        if matches!(link_mode, LinkMode::P2pDirect(_)) {
-            let is_60 = self.viewer_p2p_max_fps >= 60;
+        {
+            let fps_val = self.viewer_max_fps;
+            let (fps_label, fps_fill) = if fps_val >= 120 {
+                ("120帧", Color32::from_rgb(13, 148, 136))
+            } else if fps_val >= 60 {
+                ("60帧", Color32::from_rgb(22, 163, 74))
+            } else {
+                ("30帧", Color32::from_rgb(48, 52, 60))
+            };
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(if is_60 { "60帧" } else { "30帧" })
-                            .size(11.0)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(if is_60 {
-                        Color32::from_rgb(22, 163, 74)
-                    } else {
-                        Color32::from_rgb(48, 52, 60)
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(4.0)),
+                    egui::Button::new(RichText::new(fps_label).size(11.0).color(Color32::WHITE))
+                        .fill(fps_fill)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(4.0)),
                 )
-                .on_hover_text("P2P 直连高帧率切换 (60 FPS / 30 FPS)")
+                .on_hover_text("目标帧率上限切换 (30 / 60 / 120 FPS，P2P 与中继均生效)")
                 .clicked()
             {
-                self.viewer_p2p_max_fps = if is_60 { 30 } else { 60 };
+                self.viewer_max_fps = match fps_val {
+                    v if v >= 120 => 30,
+                    v if v >= 60 => 120,
+                    _ => 60,
+                };
                 let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetFrameRate {
-                    max_fps: self.viewer_p2p_max_fps,
+                    max_fps: self.viewer_max_fps,
                 }));
             }
         }
@@ -4506,7 +4563,7 @@ impl RemoteControlApp {
     fn render_viewer_toolbar_actions_rtl(
         &mut self,
         ui: &mut Ui,
-        link_mode: &LinkMode,
+        _link_mode: &LinkMode,
         cur_preset: ImageQualityPreset,
         monitors: &[MonitorInfo],
         active_monitor: i32,
@@ -4668,29 +4725,32 @@ impl RemoteControlApp {
                 }));
             }
         }
-        if matches!(link_mode, LinkMode::P2pDirect(_)) {
-            let is_60 = self.viewer_p2p_max_fps >= 60;
+        {
+            let fps_val = self.viewer_max_fps;
+            let (fps_label, fps_fill) = if fps_val >= 120 {
+                ("120帧", Color32::from_rgb(13, 148, 136))
+            } else if fps_val >= 60 {
+                ("60帧", Color32::from_rgb(22, 163, 74))
+            } else {
+                ("30帧", Color32::from_rgb(48, 52, 60))
+            };
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(if is_60 { "60帧" } else { "30帧" })
-                            .size(11.0)
-                            .color(Color32::WHITE),
-                    )
-                    .fill(if is_60 {
-                        Color32::from_rgb(22, 163, 74)
-                    } else {
-                        Color32::from_rgb(48, 52, 60)
-                    })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(4.0)),
+                    egui::Button::new(RichText::new(fps_label).size(11.0).color(Color32::WHITE))
+                        .fill(fps_fill)
+                        .stroke(Stroke::NONE)
+                        .rounding(Rounding::same(4.0)),
                 )
-                .on_hover_text("P2P 直连支持高帧率模式，点击在 60 FPS 与 30 FPS 间切换")
+                .on_hover_text("目标帧率上限切换 (30 / 60 / 120 FPS，P2P 与中继均生效)")
                 .clicked()
             {
-                self.viewer_p2p_max_fps = if is_60 { 30 } else { 60 };
+                self.viewer_max_fps = match fps_val {
+                    v if v >= 120 => 30,
+                    v if v >= 60 => 120,
+                    _ => 60,
+                };
                 let _ = cmd_tx.send(UiCommand::SendViewerMsg(PeerMessage::SetFrameRate {
-                    max_fps: self.viewer_p2p_max_fps,
+                    max_fps: self.viewer_max_fps,
                 }));
             }
         }

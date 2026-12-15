@@ -153,7 +153,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(width: 10),
             const Text(
-              'RemoteControl',
+              '灵犀控',
               style: TextStyle(fontWeight: FontWeight.w600),
             ),
           ],
@@ -610,11 +610,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 _infoRow('本机识别码', st.deviceIdFormatted),
                 _infoRow('设备模式', '移动端纯主控（手机控电脑）'),
                 _infoRow(
-                  '服务器端口',
-                  'HTTP ${st.httpPort} / 信令 ${st.signalPort} / 中继 ${st.relayPort}',
+                  '公网 UDP 映射',
+                  st.publicUdpAddr.isNotEmpty
+                      ? st.publicUdpAddr
+                      : '未探测到（请检查 UDP 21116 或代理设置）',
                 ),
-                if (st.publicUdpAddr.isNotEmpty)
-                  _infoRow('公网 UDP 映射', st.publicUdpAddr),
+                if (st.localCandidates.isNotEmpty)
+                  _infoRow('本机候选地址', st.localCandidates.join(', ')),
+                if (st.lastP2pDiag.isNotEmpty)
+                  _infoRow('最近打洞诊断', st.lastP2pDiag),
               ],
             ),
           ),
@@ -716,35 +720,41 @@ class _HomeScreenState extends State<HomeScreen> {
                   showSelectedIcon: false,
                   style: const ButtonStyle(
                     padding: WidgetStatePropertyAll(
-                      EdgeInsets.symmetric(horizontal: 8),
+                      EdgeInsets.symmetric(horizontal: 6),
                     ),
                   ),
                   segments: const [
                     ButtonSegment(
                       value: ThemeMode.system,
-                      label: Text(
-                        '跟随系统',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '跟随系统',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
                       ),
                     ),
                     ButtonSegment(
                       value: ThemeMode.light,
-                      label: Text(
-                        '浅色',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '浅色',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
                       ),
                     ),
                     ButtonSegment(
                       value: ThemeMode.dark,
-                      label: Text(
-                        '深色',
-                        maxLines: 1,
-                        softWrap: false,
-                        overflow: TextOverflow.ellipsis,
+                      label: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '深色',
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
                       ),
                     ),
                   ],

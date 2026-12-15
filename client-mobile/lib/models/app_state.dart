@@ -232,6 +232,7 @@ class ViewerSessionModel {
   final bool remoteLoading;
   final String? remoteError;
   final List<FileTransferItemModel> transfers;
+  final String p2pDiag;
 
   const ViewerSessionModel({
     required this.peerId,
@@ -262,6 +263,7 @@ class ViewerSessionModel {
     this.remoteLoading = false,
     this.remoteError,
     this.transfers = const [],
+    this.p2pDiag = '',
   });
 
   factory ViewerSessionModel.fromJson(Map<String, dynamic> json) {
@@ -303,6 +305,7 @@ class ViewerSessionModel {
           .whereType<Map<String, dynamic>>()
           .map(FileTransferItemModel.fromJson)
           .toList(),
+      p2pDiag: (json['p2pDiag'] ?? '').toString(),
     );
   }
 }
@@ -328,6 +331,8 @@ class MobileAppState {
   final String publicTcpAddr;
   final String publicUdpAddr;
   final int localUdpPort;
+  final List<String> localCandidates;
+  final String lastP2pDiag;
   final String? connectingHint;
   final String? toastMessage;
   final int toastSeq;
@@ -360,6 +365,8 @@ class MobileAppState {
     this.publicTcpAddr = '',
     this.publicUdpAddr = '',
     this.localUdpPort = 0,
+    this.localCandidates = const [],
+    this.lastP2pDiag = '',
     this.connectingHint,
     this.toastMessage,
     this.toastSeq = 0,
@@ -400,6 +407,10 @@ class MobileAppState {
       publicTcpAddr: (json['publicTcpAddr'] ?? '').toString(),
       publicUdpAddr: (json['publicUdpAddr'] ?? '').toString(),
       localUdpPort: (json['localUdpPort'] as num?)?.toInt() ?? 0,
+      localCandidates: (json['localCandidates'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .toList(),
+      lastP2pDiag: (json['lastP2pDiag'] ?? '').toString(),
       connectingHint: json['connectingHint']?.toString(),
       toastMessage: json['toastMessage']?.toString(),
       toastSeq: (json['toastSeq'] as num?)?.toInt() ?? 0,

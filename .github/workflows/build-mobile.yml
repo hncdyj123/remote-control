@@ -134,7 +134,7 @@ jobs:
           with plist_path.open("rb") as f:
               plist = plistlib.load(f)
           plist.setdefault("NSLocalNetworkUsageDescription", "用于局域网 P2P 发现与直连您的远程电脑")
-          plist.setdefault("CFBundleDisplayName", "RemoteControl")
+          plist["CFBundleDisplayName"] = "灵犀控"
           with plist_path.open("wb") as f:
               plistlib.dump(plist, f)
 

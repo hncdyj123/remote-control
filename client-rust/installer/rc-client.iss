@@ -1,5 +1,5 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+﻿#ifndef MyAppVersion
+  #define MyAppVersion "1.0.2"
 #endif
 
 #ifndef MyAppExeSource
@@ -10,10 +10,11 @@
   #define MyOutputDir "..\..\dist\windows"
 #endif
 
-#define MyAppName "RemoteControl"
-#define MyAppPublisher "RemoteControl"
+#define MyAppName "灵犀控"
+#define MyAppDirName "RemoteControl"
+#define MyAppPublisher "灵犀控"
 #define MyAppExeName "rc-client.exe"
-#define MyAppAssocName "RemoteControl Desktop Client"
+#define MyAppAssocName "灵犀控 桌面客户端"
 
 [Setup]
 AppId={{8F4C2A6E-1D7B-4C94-9F1E-5C3A8B2E6D11}
@@ -21,7 +22,7 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={autopf}\{#MyAppDirName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 LicenseFile=License.rtf
@@ -47,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "autostart"; Description: "Launch RemoteControl automatically on Windows login"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "开机自动启动灵犀控"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#MyAppExeSource}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion

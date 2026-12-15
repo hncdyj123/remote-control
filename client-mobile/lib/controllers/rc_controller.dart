@@ -91,6 +91,7 @@ class RcController extends ChangeNotifier {
       }
       _bindings = bindings;
       _initialized = true;
+      await _syncLocalInterfaceIps();
       _pollState();
 
       _stateTimer = Timer.periodic(
@@ -98,7 +99,7 @@ class RcController extends ChangeNotifier {
         (_) => _pollState(),
       );
       _frameTimer = Timer.periodic(
-        const Duration(milliseconds: 16),
+        const Duration(milliseconds: 8),
         (_) => _pollFrame(),
       );
       _audioTimer = Timer.periodic(
@@ -267,10 +268,46 @@ class RcController extends ChangeNotifier {
     _pollState();
   }
 
+  Future<void> _syncLocalInterfaceIps() async {
+    final b = _bindings;
+    if (b == null) return;
+    try {
+      final ifaces = await NetworkInterface.list(
+        includeLoopback: false,
+        includeLinkLocal: false,
+      );
+      final ips = <String>[];
+      for (final iface in ifaces) {
+        final name = iface.name.toLowerCase();
+        final isVirtual = name.contains('tun') ||
+            name.contains('tap') ||
+            name.contains('utun') ||
+            name.contains('wg') ||
+            name.contains('ppp');
+        for (final addr in iface.addresses) {
+          final raw = addr.address.split('%').first.trim();
+          if (raw.isEmpty || ips.contains(raw)) continue;
+          if (isVirtual) {
+            ips.add(raw);
+          } else {
+            ips.insert(0, raw);
+          }
+        }
+      }
+      if (ips.isNotEmpty) {
+        b.setLocalIps(ips.join(','));
+      }
+    } catch (_) {
+      // Ignore platform NIC query errors; Rust core retains route-probing fallback
+    }
+  }
+
   // ---- Remote Control Session ----
   void connect(String targetId, String rawCode) {
-    _bindings?.connect(targetId, rawCode);
-    _pollState();
+    _syncLocalInterfaceIps().whenComplete(() {
+      _bindings?.connect(targetId, rawCode);
+      _pollState();
+    });
   }
 
   void disconnect() {

@@ -186,8 +186,9 @@ pub fn normalize_device_id(raw: &str) -> String {
 
 pub fn merge_candidates(mut base: Vec<String>, extra: Option<&str>) -> Vec<String> {
     if let Some(addr) = extra {
-        if !addr.is_empty() && !base.iter().any(|x| x == addr) {
-            base.push(addr.to_string());
+        if !addr.is_empty() {
+            base.retain(|x| x != addr);
+            base.insert(0, addr.to_string());
         }
     }
     base

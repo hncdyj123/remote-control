@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -354,20 +354,50 @@ fn discover_local_candidates(
     }
 
     if let Some(v6_port) = udp_v6_port {
+        // Deduplicate IPv6 by /64 prefix (avoids duplicate SLAAC + privacy IPv6 per cellular SIM)
+        // and cap to at most 2 global IPv6 candidates so IPv4 candidates are never crowded out.
+        let mut seen_v6_prefixes: Vec<[u16; 4]> = Vec::new();
+        let mut dedup_v6: Vec<std::net::Ipv6Addr> = Vec::new();
         for v6 in v6_list {
+            let segs = v6.segments();
+            let prefix = [segs[0], segs[1], segs[2], segs[3]];
+            if !seen_v6_prefixes.contains(&prefix) {
+                seen_v6_prefixes.push(prefix);
+                dedup_v6.push(v6);
+                if dedup_v6.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        // Order: real RFC1918 LAN IPv4 -> other public/routable IPv4 -> deduped global IPv6 -> virtual TUN/CGNAT IPv4 -> loopback
+        let (virt_v4, normal_v4): (Vec<_>, Vec<_>) = other_v4
+            .into_iter()
+            .partition(|ip| is_virtual_benchmark_or_cgnat(*ip));
+        for ip in lan_v4.into_iter().chain(normal_v4.into_iter()) {
+            let cand = format!("{ip}:{udp_v4_port}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+        for v6 in dedup_v6 {
             let cand = format!("[{v6}]:{v6_port}");
             if !out.contains(&cand) {
                 out.push(cand);
             }
         }
-    }
-
-    // Order: real RFC1918 LAN IPs -> other public/routable IPs -> virtual TUN/CGNAT IPs -> loopback last
-    other_v4.sort_by_key(|ip| is_virtual_benchmark_or_cgnat(*ip));
-    for ip in lan_v4.into_iter().chain(other_v4.into_iter()) {
-        let cand = format!("{ip}:{udp_v4_port}");
-        if !out.contains(&cand) {
-            out.push(cand);
+        for ip in virt_v4 {
+            let cand = format!("{ip}:{udp_v4_port}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    } else {
+        other_v4.sort_by_key(|ip| is_virtual_benchmark_or_cgnat(*ip));
+        for ip in lan_v4.into_iter().chain(other_v4.into_iter()) {
+            let cand = format!("{ip}:{udp_v4_port}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
         }
     }
     out.push(format!("127.0.0.1:{udp_v4_port}"));
@@ -379,7 +409,11 @@ fn expand_symmetric_nat_candidates(primary: &[SocketAddr], deltas: &[i32]) -> Ve
     for addr in primary {
         if let SocketAddr::V4(v4) = addr {
             let ip = *v4.ip();
-            if ip.is_loopback() || ip.is_private() || ip.is_link_local() {
+            if ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || is_virtual_benchmark_or_cgnat(ip)
+            {
                 continue;
             }
             let base_port = v4.port();
@@ -401,9 +435,31 @@ fn format_cand_list(cands: &[SocketAddr]) -> String {
     if cands.is_empty() {
         return "无".to_string();
     }
-    let shown: Vec<String> = cands.iter().take(4).map(|a| a.to_string()).collect();
-    if cands.len() > 4 {
-        format!("[{}, +{}]", shown.join(", "), cands.len() - 4)
+    // Always display public IPv4 candidates first, then LAN IPv4, then IPv6, so diagnostic logs
+    // never hide the peer's public IPv4 UDP reflection behind "+N".
+    let mut ordered: Vec<SocketAddr> = cands.to_vec();
+    ordered.sort_by_key(|a| match a {
+        SocketAddr::V4(v4) => {
+            let ip = *v4.ip();
+            if !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !is_virtual_benchmark_or_cgnat(ip)
+            {
+                0u8
+            } else if ip.is_private() {
+                1u8
+            } else if is_virtual_benchmark_or_cgnat(ip) {
+                3u8
+            } else {
+                4u8
+            }
+        }
+        SocketAddr::V6(_) => 2u8,
+    });
+    let shown: Vec<String> = ordered.iter().take(6).map(|a| a.to_string()).collect();
+    if ordered.len() > 6 {
+        format!("[{}, +{}]", shown.join(", "), ordered.len() - 6)
     } else {
         format!("[{}]", shown.join(", "))
     }
@@ -413,7 +469,10 @@ fn has_public_candidate(cands: &[SocketAddr]) -> bool {
     cands.iter().any(|a| match a {
         SocketAddr::V4(v4) => {
             let ip = *v4.ip();
-            !ip.is_loopback() && !ip.is_private() && !ip.is_link_local()
+            !ip.is_loopback()
+                && !ip.is_private()
+                && !ip.is_link_local()
+                && !is_virtual_benchmark_or_cgnat(ip)
         }
         SocketAddr::V6(v6) => is_global_unicast_v6(*v6.ip()),
     })
@@ -508,6 +567,7 @@ struct UdpMultiplexer {
     sock_v6: Option<Arc<UdpSocket>>,
     local_port_v6: Option<u16>,
     routes: Arc<tokio::sync::RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>>,
+    probe_notify: Arc<Notify>,
 }
 
 impl UdpMultiplexer {
@@ -528,10 +588,12 @@ impl UdpMultiplexer {
         let routes: Arc<
             tokio::sync::RwLock<HashMap<u32, mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>>>,
         > = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let probe_notify = Arc::new(Notify::new());
 
         let recv_sock = sock.clone();
         let recv_routes = routes.clone();
         let recv_shared = shared.clone();
+        let recv_probe_notify = probe_notify.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
@@ -567,6 +629,7 @@ impl UdpMultiplexer {
                     let mut st = recv_shared.lock().unwrap();
                     st.public_udp_addr = public_udp_addr;
                     st.request_repaint();
+                    recv_probe_notify.notify_waiters();
                 }
             }
         });
@@ -609,6 +672,7 @@ impl UdpMultiplexer {
             sock_v6,
             local_port_v6,
             routes,
+            probe_notify,
         })
     }
 
@@ -645,6 +709,45 @@ impl UdpMultiplexer {
             }
         }
         cands
+    }
+
+    /// Collects local candidates AND prepends our known public UDP reflection (if any) so that
+    /// even if the signaling TCP just reconnected, the peer ALWAYS receives our public IPv4 UDP.
+    fn session_candidates(
+        &self,
+        host: &dyn HostPlatform,
+        shared: &Arc<Mutex<SharedAppState>>,
+    ) -> Vec<String> {
+        let mut cands = self.local_candidates(host, shared);
+        let pub_udp = shared
+            .lock()
+            .map(|st| st.public_udp_addr.trim().to_string())
+            .unwrap_or_default();
+        if !pub_udp.is_empty() && !cands.iter().any(|c| c == &pub_udp) {
+            cands.insert(0, pub_udp);
+        }
+        cands
+    }
+
+    /// Sends a fresh UDP_PROBE and waits briefly for ProbeAck so the server's DeviceEntry has
+    /// our latest public UDP address BEFORE ConnectReq / ConnectResp is processed.
+    async fn refresh_probe_and_wait(
+        &self,
+        shared: &Arc<Mutex<SharedAppState>>,
+        server_host: &str,
+        probe_port: u16,
+        device_id: &str,
+        auth_token: &str,
+    ) {
+        let had_pub = shared
+            .lock()
+            .map(|st| !st.public_udp_addr.trim().is_empty())
+            .unwrap_or(false);
+        let wait_ms = if had_pub { 100 } else { 280 };
+        let notified = self.probe_notify.notified();
+        self.send_probe(server_host, probe_port, device_id, auth_token)
+            .await;
+        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), notified).await;
     }
 
     async fn send_probe(
@@ -1243,7 +1346,7 @@ async fn run_engine_loop(
             device_name,
             os_name: host.os_name(),
             local_addrs: lan_addrs,
-            version: "1.0.2".to_string(),
+            version: "1.0.3".to_string(),
             auth_token: auth_token.clone(),
         });
 
@@ -1294,7 +1397,16 @@ async fn run_engine_loop(
                                 } else {
                                     build_auth_proof(&session_id, &r.target_id, r.raw_code.trim())
                                 };
-                                let cands = udp_mux.local_candidates(host.as_ref(), &shared);
+                                udp_mux
+                                    .refresh_probe_and_wait(
+                                        &shared,
+                                        &server_host,
+                                        signal_port,
+                                        &my_id,
+                                        &auth_token,
+                                    )
+                                    .await;
+                                let cands = udp_mux.session_candidates(host.as_ref(), &shared);
                                 let _ = sig_out_tx.send(SignalMessage::ConnectReq {
                                     session_id: session_id.clone(),
                                     from_device_id: my_id,
@@ -1512,10 +1624,16 @@ async fn run_engine_loop(
                             } else {
                                 build_auth_proof(&session_id, &norm_target, raw_code.trim())
                             };
-                            let cands = udp_mux.local_candidates(host.as_ref(), &shared);
                             udp_mux
-                                .send_probe(&server_host, signal_port, &my_id, &auth_token)
+                                .refresh_probe_and_wait(
+                                    &shared,
+                                    &server_host,
+                                    signal_port,
+                                    &my_id,
+                                    &auth_token,
+                                )
                                 .await;
+                            let cands = udp_mux.session_candidates(host.as_ref(), &shared);
 
                             let _ = sig_out_tx.send(SignalMessage::ConnectReq {
                                 session_id: session_id.clone(),
@@ -1797,7 +1915,16 @@ async fn run_engine_loop(
                                 continue;
                             };
                             let (sw, sh) = host.screen_dimensions();
-                            let local_cands = udp_mux.local_candidates(host.as_ref(), &shared);
+                            udp_mux
+                                .refresh_probe_and_wait(
+                                    &shared,
+                                    &server_host,
+                                    signal_port,
+                                    &cfg_snapshot.device_id,
+                                    &auth_token,
+                                )
+                                .await;
+                            let local_cands = udp_mux.session_candidates(host.as_ref(), &shared);
 
                             pending_controlled = Some(PendingControlledHandshake {
                                 session_id: session_id.clone(),
@@ -1806,14 +1933,6 @@ async fn run_engine_loop(
                                 auth_type_code: matched_auth,
                                 cipher: Arc::new(cipher),
                             });
-                            udp_mux
-                                .send_probe(
-                                    &server_host,
-                                    signal_port,
-                                    &cfg_snapshot.device_id,
-                                    &auth_token,
-                                )
-                                .await;
 
                             let _ = sig_out_tx.send(SignalMessage::ConnectResp {
                                 session_id,
@@ -4854,6 +4973,8 @@ mod tests {
 
         let cands: Vec<SocketAddr> = vec![
             "192.168.1.10:50000".parse().unwrap(),
+            "198.18.0.1:50000".parse().unwrap(),
+            "100.64.0.2:50000".parse().unwrap(),
             "127.0.0.1:50000".parse().unwrap(),
             "203.0.113.9:40000".parse().unwrap(),
         ];
@@ -4862,8 +4983,22 @@ mod tests {
         assert!(extra.contains(&"203.0.113.9:39999".parse().unwrap()));
         assert!(!extra.iter().any(|a| a.ip().is_loopback()));
         assert!(!extra.iter().any(|a| match a.ip() {
-            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V4(v4) => v4.is_private() || is_virtual_benchmark_or_cgnat(v4),
             _ => false,
         }));
+
+        // Verify IPv6 /64 prefix dedup + IPv4-first ordering (RFC 3849 doc addresses)
+        let host_ips: Vec<IpAddr> = vec![
+            "2001:db8:1:1::10".parse().unwrap(),
+            "2001:db8:1:1::20".parse().unwrap(),
+            "2001:db8:2:2::10".parse().unwrap(),
+            "2001:db8:2:2::20".parse().unwrap(),
+            "2001:db8:3:3::10".parse().unwrap(),
+            "192.168.1.20".parse().unwrap(),
+        ];
+        let discovered = discover_local_candidates(50000, Some(50001), &host_ips);
+        let v6_count = discovered.iter().filter(|s| s.starts_with('[')).count();
+        assert!(v6_count <= 2, "expected <= 2 deduped IPv6 candidates, got {discovered:?}");
+        assert!(discovered[0].starts_with("192.168.") || !discovered[0].starts_with('['));
     }
 }

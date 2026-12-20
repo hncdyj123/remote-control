@@ -57,15 +57,15 @@ public final class DeviceIdUtil {
      */
     public static List<String> mergeCandidates(List<String> baseCandidates, String extraAddr) {
         List<String> merged = new ArrayList<>(8);
+        if (extraAddr != null && !extraAddr.isEmpty()) {
+            merged.add(extraAddr);
+        }
         if (baseCandidates != null) {
             for (String item : baseCandidates) {
                 if (item != null && !item.isEmpty() && !merged.contains(item)) {
                     merged.add(item);
                 }
             }
-        }
-        if (extraAddr != null && !extraAddr.isEmpty() && !merged.contains(extraAddr)) {
-            merged.add(extraAddr);
         }
         return merged;
     }

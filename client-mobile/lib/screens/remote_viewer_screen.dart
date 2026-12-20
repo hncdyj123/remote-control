@@ -40,13 +40,15 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   double _rotaryKnobAngle = -math.pi / 2;
   int _rotarySpinDir = 0; // 1 = counter-clockwise (up), -1 = clockwise (down), 0 = idle
 
-  // #2 Direct live keyboard (zero-modal, zero-send-button IME bridge)
-  bool _liveKeyboardOpen = false;
-  bool _liveImeResetting = false;
-  final TextEditingController _liveImeCtrl = TextEditingController(
+  // Invisible system-keyboard bridge (no floating bar; directly opens phone's default IME)
+  bool _inputBarOpen = false;
+  bool _inputHadFocus = false;
+  bool _submittingInput = false;
+  bool _imeResetting = false;
+  final TextEditingController _inputCtrl = TextEditingController(
     text: _kImeSentinel,
   );
-  final FocusNode _liveImeFocus = FocusNode();
+  final FocusNode _inputFocus = FocusNode();
 
   // Target max FPS (applies to both P2P and Relay modes)
   int _selectedMaxFps = 60;
@@ -81,7 +83,8 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     super.initState();
     WakelockPlus.enable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    _liveImeCtrl.addListener(_onLiveImeChanged);
+    _inputFocus.addListener(_onInputFocusChanged);
+    _inputCtrl.addListener(_onSystemImeChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // #3 Cursor dedup: hide remote built-in red dot in trackpad mode (we draw crisp white arrow)
       widget.controller.setCursorOverlay(_mode == _TouchControlMode.direct);
@@ -90,9 +93,10 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
 
   @override
   void dispose() {
-    _liveImeCtrl.removeListener(_onLiveImeChanged);
-    _liveImeCtrl.dispose();
-    _liveImeFocus.dispose();
+    _inputFocus.removeListener(_onInputFocusChanged);
+    _inputCtrl.removeListener(_onSystemImeChanged);
+    _inputCtrl.dispose();
+    _inputFocus.dispose();
     _releaseAllHeldInputs();
     WakelockPlus.disable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -377,55 +381,85 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     }
   }
 
-  void _resetLiveImeSentinel() {
-    _liveImeResetting = true;
-    _liveImeCtrl.value = const TextEditingValue(
+  void _resetImeSentinel() {
+    _imeResetting = true;
+    _inputCtrl.value = const TextEditingValue(
       text: _kImeSentinel,
       selection: TextSelection.collapsed(offset: 1),
     );
-    _liveImeResetting = false;
+    _imeResetting = false;
   }
 
-  void _onLiveImeChanged() {
-    if (_liveImeResetting || !_liveKeyboardOpen) return;
-    final val = _liveImeCtrl.value;
-    // Wait for CJK IME composing (e.g. pinyin pre-edit) to commit before transmitting
+  void _onSystemImeChanged() {
+    if (_imeResetting || !_inputBarOpen) return;
+    final val = _inputCtrl.value;
+    // Wait for CJK IME composing (e.g. pinyin candidate selection) to commit
     if (val.composing.isValid && !val.composing.isCollapsed) {
       return;
     }
     final raw = val.text;
     if (raw.isEmpty) {
       widget.controller.sendKeyTap(WinVk.backspace);
-      _resetLiveImeSentinel();
+      _resetImeSentinel();
       return;
     }
     final committed = raw.replaceAll(_kImeSentinel, '');
     if (committed.isNotEmpty) {
       widget.controller.sendTextInput(committed);
-      _resetLiveImeSentinel();
+      _resetImeSentinel();
     } else if (val.selection.baseOffset != 1) {
-      _resetLiveImeSentinel();
+      _resetImeSentinel();
     }
   }
 
-  void _openLiveKeyboard() {
+  void _onInputFocusChanged() {
+    if (_inputFocus.hasFocus) {
+      _inputHadFocus = true;
+    } else if (_inputBarOpen && _inputHadFocus && !_submittingInput) {
+      setState(() {
+        _inputBarOpen = false;
+        _inputHadFocus = false;
+      });
+    }
+  }
+
+  void _openInputBar() {
     setState(() {
-      _liveKeyboardOpen = true;
+      _inputBarOpen = true;
+      _inputHadFocus = false;
       _mouseWheelOpen = false;
     });
-    _resetLiveImeSentinel();
+    _resetImeSentinel();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        _liveImeFocus.requestFocus();
+        _inputFocus.requestFocus();
       }
     });
   }
 
-  void _closeLiveKeyboard() {
-    _liveImeFocus.unfocus();
-    if (_liveKeyboardOpen) {
-      setState(() => _liveKeyboardOpen = false);
+  void _closeInputBar() {
+    _inputHadFocus = false;
+    _inputFocus.unfocus();
+    if (_inputBarOpen) {
+      setState(() => _inputBarOpen = false);
     }
+  }
+
+  void _submitInputText() {
+    _submittingInput = true;
+    final pending = _inputCtrl.text.replaceAll(_kImeSentinel, '');
+    if (pending.isNotEmpty) {
+      widget.controller.sendTextInput(pending);
+    }
+    widget.controller.sendKeyTap(WinVk.enter);
+    _resetImeSentinel();
+    _inputFocus.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _submittingInput = false;
+      if (mounted && _inputBarOpen && !_inputFocus.hasFocus) {
+        _inputFocus.requestFocus();
+      }
+    });
   }
 
   void _cycleMonitor(ViewerSessionModel viewer) {
@@ -456,7 +490,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   }
 
   void _showFileTransferSheet() {
-    _closeLiveKeyboard();
+    _closeInputBar();
     final curPath = widget.controller.state.viewer?.remotePath ?? '';
     widget.controller.fileListRemote(curPath);
     showModalBottomSheet<void>(
@@ -996,6 +1030,19 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                               onPressed: () => widget.controller
                                   .setAudioEnabled(!viewer.audioEnabled),
                             ),
+                            if (_inputBarOpen)
+                              IconButton(
+                                tooltip: '收起键盘',
+                                iconSize: 19,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                  minWidth: 32,
+                                  minHeight: 32,
+                                ),
+                                color: RcColors.accentLight,
+                                icon: const Icon(Icons.keyboard_hide_outlined),
+                                onPressed: _closeInputBar,
+                              ),
                             if (_zoom > 1.05)
                               IconButton(
                                 tooltip: '重置缩放',
@@ -1161,7 +1208,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                   ),
 
                 // 3. Bottom Control & Shortcut Toolbar (auto-centered in landscape #1)
-                if (_hudVisible && !_liveKeyboardOpen)
+                if (_hudVisible && !_inputBarOpen)
                   Positioned(
                     left: 0,
                     right: 0,
@@ -1215,8 +1262,8 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                                     _toolChip(
                                       icon: Icons.keyboard_alt_outlined,
                                       label: '输入',
-                                      active: _liveKeyboardOpen,
-                                      onTap: _openLiveKeyboard,
+                                      active: _inputBarOpen,
+                                      onTap: _openInputBar,
                                     ),
                                     _toolChip(
                                       icon: Icons.ads_click,
@@ -1268,123 +1315,33 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   ),
 
-                // #2 Direct Live Keyboard Floating 1-line Accessory Bar (zero modal, zero Send button)
-                if (_liveKeyboardOpen)
+                // Invisible 1x1 System-Keyboard Bridge (zero floating UI above keyboard)
+                if (_inputBarOpen)
                   Positioned(
                     left: 0,
-                    right: 0,
-                    bottom: MediaQuery.of(context).viewInsets.bottom,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF171B24).withValues(alpha: 0.96),
-                        border: const Border(
-                          top: BorderSide(color: Colors.white24, width: 1.0),
-                        ),
-                      ),
-                      child: SafeArea(
-                        top: false,
-                        child: Row(
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 3,
-                              ),
-                              decoration: BoxDecoration(
-                                color: RcColors.accent.withValues(alpha: 0.28),
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: const Text(
-                                '实时直输',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: TextField(
-                                controller: _liveImeCtrl,
-                                focusNode: _liveImeFocus,
-                                autofocus: true,
-                                autocorrect: false,
-                                enableSuggestions: true,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 13,
-                                ),
-                                textInputAction: TextInputAction.newline,
-                                decoration: const InputDecoration(
-                                  isDense: true,
-                                  contentPadding: EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 6,
-                                  ),
-                                  hintText: '直接打字即刻同步到远端电脑...',
-                                  hintStyle: TextStyle(
-                                    color: Colors.white54,
-                                    fontSize: 12,
-                                  ),
-                                  border: InputBorder.none,
-                                ),
-                                onSubmitted: (_) {
-                                  widget.controller.sendKeyTap(WinVk.enter);
-                                  _resetLiveImeSentinel();
-                                  _liveImeFocus.requestFocus();
-                                },
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: '退格',
-                              iconSize: 19,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 34,
-                                minHeight: 34,
-                              ),
-                              color: Colors.white,
-                              icon: const Icon(Icons.backspace_outlined),
-                              onPressed: () =>
-                                  widget.controller.sendKeyTap(WinVk.backspace),
-                            ),
-                            IconButton(
-                              tooltip: '回车',
-                              iconSize: 19,
-                              padding: EdgeInsets.zero,
-                              constraints: const BoxConstraints(
-                                minWidth: 34,
-                                minHeight: 34,
-                              ),
-                              color: Colors.white,
-                              icon: const Icon(Icons.keyboard_return),
-                              onPressed: () =>
-                                  widget.controller.sendKeyTap(WinVk.enter),
-                            ),
-                            TextButton(
-                              onPressed: _closeLiveKeyboard,
-                              style: TextButton.styleFrom(
-                                foregroundColor: Colors.white70,
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 8),
-                                minimumSize: const Size(44, 32),
-                              ),
-                              child: const Text('收起',
-                                  style: TextStyle(fontSize: 12)),
-                            ),
-                          ],
+                    bottom: 0,
+                    width: 1,
+                    height: 1,
+                    child: IgnorePointer(
+                      child: Opacity(
+                        opacity: 0.0,
+                        child: TextField(
+                          controller: _inputCtrl,
+                          focusNode: _inputFocus,
+                          autofocus: true,
+                          showCursor: false,
+                          enableInteractiveSelection: false,
+                          autocorrect: false,
+                          enableSuggestions: true,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _submitInputText(),
                         ),
                       ),
                     ),
                   ),
 
                 // 4. Bottom-Right Edge-Docked Floating Mouse Button / Draggable Rotary Wheel
-                if (!_liveKeyboardOpen)
+                if (!_inputBarOpen)
                   _buildFloatingMouseControl(context, viewport),
               ],
             );

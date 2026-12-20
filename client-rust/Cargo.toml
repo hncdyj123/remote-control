@@ -1,6 +1,6 @@
 [package]
 name = "rc-client"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "RemoteControl 2-in-1 Controller & Controlled Desktop Client (Windows 10+)"
 

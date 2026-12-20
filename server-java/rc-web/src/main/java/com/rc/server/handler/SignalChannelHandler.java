@@ -265,8 +265,11 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
         }
         if (Boolean.TRUE.equals(frame.getAccepted())) {
             String controlledUdp = deviceRegistryService.getPublicUdpAddr(sess.getControlledId());
+            String latestCtrlUdp = deviceRegistryService.getPublicUdpAddr(sess.getControllerId());
             List<String> enrichedControlledCands = DeviceIdUtil.mergeCandidates(
                     frame.getControlledCandidates(), controlledUdp);
+            List<String> latestCtrlCands = DeviceIdUtil.mergeCandidates(
+                    sess.getControllerCandidates(), latestCtrlUdp);
             String relaySecret = authStoreService.getRelaySecret();
             String controlledToken = relaySessionService.issueRelayToken(
                     relaySecret, frame.getSessionId(), sess.getControlledId(), RelayRoleEnum.CONTROLLED.getCode());
@@ -278,7 +281,7 @@ public class SignalChannelHandler extends SimpleChannelInboundHandler<ByteBuf> {
                     .sessionId(frame.getSessionId())
                     .relayPort(serverProperties.getRelayPort())
                     .relayToken(controlledToken)
-                    .controllerCandidates(sess.getControllerCandidates())
+                    .controllerCandidates(latestCtrlCands)
                     .forceRelay(Boolean.TRUE.equals(sess.getForceRelay()))
                     .build());
 

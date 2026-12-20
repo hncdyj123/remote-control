@@ -638,7 +638,8 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                     continue;
                 };
                 let devs = state.devices.read().await;
-                let ctrl_tx = devs.get(&sess.controller_id).map(|d| d.tx.clone());
+                let ctrl_entry = devs.get(&sess.controller_id).cloned();
+                let ctrl_tx = ctrl_entry.as_ref().map(|d| d.tx.clone());
                 let controlled_entry = devs.get(&sess.controlled_id).cloned();
                 drop(devs);
 
@@ -646,8 +647,15 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                     let controlled_udp = controlled_entry
                         .as_ref()
                         .and_then(|d| d.public_udp_addr.clone());
+                    let latest_ctrl_udp = ctrl_entry
+                        .as_ref()
+                        .and_then(|d| d.public_udp_addr.clone());
                     let enriched_controlled_cands =
                         merge_candidates(controlled_candidates, controlled_udp.as_deref());
+                    let latest_ctrl_cands = merge_candidates(
+                        sess.controller_candidates.clone(),
+                        latest_ctrl_udp.as_deref(),
+                    );
                     let relay_secret = state.auth_store.read().await.data.relay_secret.clone();
 
                     // Issue independent, role+deviceId-bound single-use relay tokens for each side
@@ -669,7 +677,7 @@ async fn handle_signal_conn(stream: TcpStream, peer_addr: SocketAddr, state: Arc
                             session_id: session_id.clone(),
                             relay_port: state.args.relay_port,
                             relay_token: host_relay_token,
-                            controller_candidates: sess.controller_candidates.clone(),
+                            controller_candidates: latest_ctrl_cands,
                             force_relay: sess.force_relay,
                         });
                     }

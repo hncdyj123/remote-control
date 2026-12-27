@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../ffi/rc_bindings.dart';
 import '../models/app_state.dart';
+import '../models/custom_shortcut.dart';
 
 class RcController extends ChangeNotifier {
   static const MethodChannel _audioChannel =
@@ -23,6 +24,8 @@ class RcController extends ChangeNotifier {
   Timer? _audioTimer;
   bool _nativeAudioStarted = false;
   String _localDownloadDir = '';
+  File? _shortcutsFile;
+  List<CustomShortcut> _shortcuts = CustomShortcut.defaults();
 
   bool _initialized = false;
   String? _initError;
@@ -40,6 +43,7 @@ class RcController extends ChangeNotifier {
   bool get initialized => _initialized;
   String? get initError => _initError;
   ui.Image? get currentImage => _currentImage;
+  List<CustomShortcut> get shortcuts => List.unmodifiable(_shortcuts);
 
   String? consumePendingToast() {
     final msg = _pendingToast;
@@ -66,6 +70,10 @@ class RcController extends ChangeNotifier {
         dlDir.createSync(recursive: true);
       }
       _localDownloadDir = dlDir.path;
+      _shortcutsFile = File(
+        '${dataDir.path}${Platform.pathSeparator}shortcuts.json',
+      );
+      _shortcuts = await CustomShortcutStore.loadFromFile(_shortcutsFile!);
 
       final osLabel = Platform.isAndroid
           ? 'Android'
@@ -381,6 +389,91 @@ class RcController extends ChangeNotifier {
 
   void sendLockScreen() {
     _bindings?.sendLockScreen();
+  }
+
+  // ---- Custom Shortcuts & Macros ----
+  void _persistShortcuts() {
+    final f = _shortcutsFile;
+    if (f == null) return;
+    CustomShortcutStore.saveToFile(f, _shortcuts);
+  }
+
+  void addShortcut(CustomShortcut shortcut) {
+    _shortcuts = [shortcut, ..._shortcuts];
+    _persistShortcuts();
+    notifyListeners();
+  }
+
+  void updateShortcut(CustomShortcut updated) {
+    final idx = _shortcuts.indexWhere((s) => s.id == updated.id);
+    if (idx < 0) return;
+    final next = List<CustomShortcut>.from(_shortcuts);
+    next[idx] = updated;
+    _shortcuts = next;
+    _persistShortcuts();
+    notifyListeners();
+  }
+
+  void deleteShortcut(String id) {
+    _shortcuts = _shortcuts.where((s) => s.id != id).toList();
+    _persistShortcuts();
+    notifyListeners();
+  }
+
+  void reorderShortcut(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _shortcuts.length) return;
+    var target = newIndex;
+    if (target > oldIndex) target -= 1;
+    if (target < 0 || target >= _shortcuts.length || target == oldIndex) return;
+    final next = List<CustomShortcut>.from(_shortcuts);
+    final item = next.removeAt(oldIndex);
+    next.insert(target, item);
+    _shortcuts = next;
+    _persistShortcuts();
+    notifyListeners();
+  }
+
+  void resetShortcutsToDefaults() {
+    _shortcuts = CustomShortcut.defaults();
+    _persistShortcuts();
+    notifyListeners();
+  }
+
+  Future<void> triggerShortcut(CustomShortcut shortcut) async {
+    if (shortcut.special == 'CAD') {
+      sendCtrlAltDel();
+      return;
+    }
+    if (shortcut.steps.length == 1) {
+      final only = shortcut.steps.first;
+      if (only.mods.length == 1 &&
+          only.mods.first == 'Win' &&
+          only.key.toUpperCase() == 'L') {
+        sendLockScreen();
+        return;
+      }
+    }
+    for (var i = 0; i < shortcut.steps.length; i++) {
+      final step = shortcut.steps[i];
+      final modVks = step.modifierVks;
+      final mainVk = step.keyVk;
+      if (mainVk != null) {
+        if (modVks.isEmpty) {
+          sendKeyTap(mainVk);
+        } else {
+          sendCombo(modVks, mainVk);
+        }
+      } else if (modVks.isNotEmpty) {
+        if (modVks.length == 1) {
+          sendKeyTap(modVks.first);
+        } else {
+          sendCombo(modVks.sublist(0, modVks.length - 1), modVks.last);
+        }
+      }
+      if (i + 1 < shortcut.steps.length) {
+        await Future<void>.delayed(const Duration(milliseconds: 45));
+      }
+    }
   }
 
   void setQuality(int presetIdx) {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -8,7 +9,9 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../controllers/rc_controller.dart';
 import '../models/app_state.dart';
+import '../models/custom_shortcut.dart';
 import '../theme/app_theme.dart';
+import '../widgets/custom_shortcut_sheets.dart';
 
 enum _TouchControlMode { trackpad, direct }
 
@@ -28,6 +31,9 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   bool _landscapeLocked = false;
   bool _hudVisible = true;
   bool _shortcutBarOpen = false;
+  String _activeShortcutCategory = '全部';
+  String? _shortcutFeedbackText;
+  Timer? _shortcutFeedbackTimer;
   bool _dragLockActive = false;
   bool _mouseWheelOpen = false;
   double? _mouseDockBottom;
@@ -93,6 +99,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
 
   @override
   void dispose() {
+    _shortcutFeedbackTimer?.cancel();
     _inputFocus.removeListener(_onInputFocusChanged);
     _inputCtrl.removeListener(_onSystemImeChanged);
     _inputCtrl.dispose();
@@ -266,7 +273,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     double safeBottom,
   ) {
     final minBottom = _hudVisible
-        ? (safeBottom + (_shortcutBarOpen ? 168.0 : 76.0))
+        ? (safeBottom + (_shortcutBarOpen ? 216.0 : 76.0))
         : (safeBottom + 20.0);
     final maxBottom = math.max(
       minBottom,
@@ -274,6 +281,26 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     );
     final desired = _mouseDockBottom ?? (minBottom + 10.0);
     return desired.clamp(minBottom, maxBottom);
+  }
+
+  void _showShortcutFeedback(String text) {
+    _shortcutFeedbackTimer?.cancel();
+    setState(() => _shortcutFeedbackText = text);
+    _shortcutFeedbackTimer = Timer(const Duration(milliseconds: 1350), () {
+      if (mounted) {
+        setState(() => _shortcutFeedbackText = null);
+      }
+    });
+  }
+
+  Future<void> _triggerCustomShortcut(CustomShortcut sc) async {
+    HapticFeedback.selectionClick();
+    final prefix = sc.isMacro ? '宏 · ' : '';
+    final detail = sc.showFormulaSubtitle
+        ? '${sc.displayTitle} (${sc.formula})'
+        : sc.displayTitle;
+    _showShortcutFeedback('$prefix$detail');
+    await widget.controller.triggerShortcut(sc);
   }
 
   void _toggleModifier(String name) {
@@ -1207,6 +1234,65 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   ),
 
+                // Lightweight iOS 18 Floating Shortcut Feedback Pill
+                if (_shortcutFeedbackText != null)
+                  Positioned(
+                    top: _hudVisible ? 72 : 16,
+                    left: 24,
+                    right: 24,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xE6141418),
+                            borderRadius: BorderRadius.circular(99),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.16),
+                              width: 0.7,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.42),
+                                blurRadius: 14,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: const BoxDecoration(
+                                  color: RcColors.accent,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Text(
+                                  _shortcutFeedbackText!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
                 // 3. Bottom Control & Shortcut Toolbar (auto-centered in landscape #1)
                 if (_hudVisible && !_inputBarOpen)
                   Positioned(
@@ -1218,7 +1304,8 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (_shortcutBarOpen) _buildShortcutStrip(),
+                          if (_shortcutBarOpen)
+                            _buildShortcutStrip(isLandscapeViewport),
                           Align(
                             alignment: isLandscapeViewport
                                 ? Alignment.center
@@ -1367,7 +1454,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
           behavior: HitTestBehavior.opaque,
           onVerticalDragUpdate: (details) {
             final minBottom = _hudVisible
-                ? (padding.bottom + (_shortcutBarOpen ? 168.0 : 76.0))
+                ? (padding.bottom + (_shortcutBarOpen ? 216.0 : 76.0))
                 : (padding.bottom + 20.0);
             final maxBottom = math.max(
               minBottom,
@@ -1417,7 +1504,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
 
     const dialSize = 152.0;
     final minDialBottom = _hudVisible
-        ? (padding.bottom + (_shortcutBarOpen ? 168.0 : 76.0))
+        ? (padding.bottom + (_shortcutBarOpen ? 216.0 : 76.0))
         : (padding.bottom + 18.0);
     final maxDialBottom = math.max(
       minDialBottom,
@@ -1647,62 +1734,359 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     );
   }
 
-  Widget _buildShortcutStrip() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.76),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white12),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _keyChip('Ctrl', active: _modCtrl, onTap: () => _toggleModifier('ctrl')),
-                _keyChip('Alt', active: _modAlt, onTap: () => _toggleModifier('alt')),
-                _keyChip('Shift', active: _modShift, onTap: () => _toggleModifier('shift')),
-                _keyChip('Win', active: _modWin, onTap: () => _toggleModifier('win')),
-                const SizedBox(width: 6),
-                _keyChip('Esc', onTap: () => _sendKeyWithActiveModifiers(WinVk.escape)),
-                _keyChip('Tab', onTap: () => _sendKeyWithActiveModifiers(WinVk.tab)),
-                _keyChip('Enter', onTap: () => _sendKeyWithActiveModifiers(WinVk.enter)),
-                _keyChip('BS', onTap: () => _sendKeyWithActiveModifiers(WinVk.backspace)),
-                _keyChip('Del', onTap: () => _sendKeyWithActiveModifiers(WinVk.delete)),
-                _keyChip('↑', onTap: () => _sendKeyWithActiveModifiers(WinVk.up)),
-                _keyChip('↓', onTap: () => _sendKeyWithActiveModifiers(WinVk.down)),
-                _keyChip('←', onTap: () => _sendKeyWithActiveModifiers(WinVk.left)),
-                _keyChip('→', onTap: () => _sendKeyWithActiveModifiers(WinVk.right)),
-              ],
+  Widget _buildShortcutStrip(bool isLandscapeViewport) {
+    final filtered = widget.controller.shortcuts
+        .where((s) => s.matchesCategory(_activeShortcutCategory))
+        .toList();
+
+    final card = ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(9, 7, 9, 8),
+          decoration: BoxDecoration(
+            color: const Color(0xCC1C1C20),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.14),
+              width: 0.7,
             ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.42),
+                blurRadius: 18,
+                offset: const Offset(0, 6),
+              ),
+            ],
           ),
-          const SizedBox(height: 6),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _keyChip('Ctrl+C', onTap: () => widget.controller.sendCombo([WinVk.control], WinVk.keyC)),
-                _keyChip('Ctrl+V', onTap: () => widget.controller.sendCombo([WinVk.control], WinVk.keyV)),
-                _keyChip('Ctrl+X', onTap: () => widget.controller.sendCombo([WinVk.control], WinVk.keyX)),
-                _keyChip('Ctrl+Z', onTap: () => widget.controller.sendCombo([WinVk.control], WinVk.keyZ)),
-                _keyChip('Ctrl+A', onTap: () => widget.controller.sendCombo([WinVk.control], WinVk.keyA)),
-                _keyChip('Win+D', onTap: () => widget.controller.sendCombo([WinVk.lWin], WinVk.keyD)),
-                _keyChip('Alt+Tab', onTap: () => widget.controller.sendCombo([WinVk.alt], WinVk.tab)),
-                _keyChip('Alt+F4', onTap: () => widget.controller.sendCombo([WinVk.alt], WinVk.f4)),
-                _keyChip('F5', onTap: () => widget.controller.sendKeyTap(WinVk.f5)),
-                _keyChip(
-                  'Ctrl+Alt+Del',
-                  danger: true,
-                  onTap: () => widget.controller.sendCtrlAltDel(),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Top bar: iOS 18 Segmented Categories + Custom & Manage actions
+              Row(
+                children: [
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Container(
+                        padding: const EdgeInsets.all(2.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0x3D767680),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: CustomShortcut.filterCategories.map((cat) {
+                            final active = _activeShortcutCategory == cat;
+                            return GestureDetector(
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                setState(() => _activeShortcutCategory = cat);
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 160),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 3.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: active
+                                      ? const Color(0xB3636366)
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(7.5),
+                                ),
+                                child: Text(
+                                  cat,
+                                  style: TextStyle(
+                                    color: active
+                                        ? Colors.white
+                                        : const Color(0x99EBEBF5),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  _stripActionPill(
+                    label: '+ 自定义',
+                    highlight: true,
+                    onTap: () => showCustomShortcutBuilderSheet(
+                      context,
+                      controller: widget.controller,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  _stripActionPill(
+                    label: '管理',
+                    onTap: () => showCustomShortcutManagerSheet(
+                      context,
+                      controller: widget.controller,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+
+              // Row 1: Sticky modifiers + frequent single keys
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    _keyChip(
+                      'Ctrl',
+                      active: _modCtrl,
+                      onTap: () => _toggleModifier('ctrl'),
+                    ),
+                    _keyChip(
+                      'Alt',
+                      active: _modAlt,
+                      onTap: () => _toggleModifier('alt'),
+                    ),
+                    _keyChip(
+                      'Shift',
+                      active: _modShift,
+                      onTap: () => _toggleModifier('shift'),
+                    ),
+                    _keyChip(
+                      'Win',
+                      active: _modWin,
+                      onTap: () => _toggleModifier('win'),
+                    ),
+                    const SizedBox(width: 5),
+                    _keyChip(
+                      'Esc',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.escape),
+                    ),
+                    _keyChip(
+                      'Tab',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.tab),
+                    ),
+                    _keyChip(
+                      'Enter',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.enter),
+                    ),
+                    _keyChip(
+                      'BS',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.backspace),
+                    ),
+                    _keyChip(
+                      'Del',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.delete),
+                    ),
+                    _keyChip(
+                      '↑',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.up),
+                    ),
+                    _keyChip(
+                      '↓',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.down),
+                    ),
+                    _keyChip(
+                      '←',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.left),
+                    ),
+                    _keyChip(
+                      '→',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.right),
+                    ),
+                    _keyChip(
+                      'Home',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.home),
+                    ),
+                    _keyChip(
+                      'End',
+                      onTap: () => _sendKeyWithActiveModifiers(WinVk.end),
+                    ),
+                  ],
                 ),
+              ),
+              const SizedBox(height: 6),
+
+              // Row 2: Custom & Preset Shortcuts (tap = trigger, long-press = edit)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final sc in filtered)
+                      _customShortcutChip(sc),
+                    _addShortcutTailChip(),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    return Align(
+      alignment: isLandscapeViewport ? Alignment.center : Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: isLandscapeViewport ? 680 : double.infinity,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: card,
+        ),
+      ),
+    );
+  }
+
+  Widget _stripActionPill({
+    required String label,
+    bool highlight = false,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: highlight
+          ? RcColors.accent.withValues(alpha: 0.24)
+          : Colors.white.withValues(alpha: 0.10),
+      borderRadius: BorderRadius.circular(99),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(99),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(99),
+            border: Border.all(
+              color: highlight
+                  ? RcColors.accent.withValues(alpha: 0.58)
+                  : Colors.white.withValues(alpha: 0.16),
+              width: 0.6,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: highlight ? const Color(0xFFFF7A93) : Colors.white,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _customShortcutChip(CustomShortcut sc) {
+    final Color bg;
+    final Color border;
+    final Color textColor;
+    if (sc.danger) {
+      bg = const Color(0x3DFF453A);
+      border = const Color(0x8CFF453A);
+      textColor = const Color(0xFFFFD0CD);
+    } else if (sc.isMacro) {
+      bg = const Color(0x38FF9F0A);
+      border = const Color(0x85FF9F0A);
+      textColor = Colors.white;
+    } else if (sc.custom) {
+      bg = RcColors.accent.withValues(alpha: 0.24);
+      border = RcColors.accent.withValues(alpha: 0.54);
+      textColor = Colors.white;
+    } else {
+      bg = Colors.white.withValues(alpha: 0.13);
+      border = Colors.white.withValues(alpha: 0.16);
+      textColor = Colors.white;
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(11),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(11),
+          onTap: () => _triggerCustomShortcut(sc),
+          onLongPress: sc.special == null
+              ? () {
+                  HapticFeedback.mediumImpact();
+                  showCustomShortcutBuilderSheet(
+                    context,
+                    controller: widget.controller,
+                    editing: sc,
+                  );
+                }
+              : null,
+          child: Container(
+            padding: EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: sc.showFormulaSubtitle ? 4.5 : 8,
+            ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: border, width: 0.6),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  sc.displayTitle,
+                  style: TextStyle(
+                    color: textColor,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.15,
+                  ),
+                ),
+                if (sc.showFormulaSubtitle) ...[
+                  const SizedBox(height: 1.5),
+                  Text(
+                    sc.formula,
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.68),
+                      fontSize: 9.5,
+                      fontWeight: FontWeight.w500,
+                      height: 1.1,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _addShortcutTailChip() {
+    return Material(
+      color: RcColors.accent.withValues(alpha: 0.12),
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(11),
+        onTap: () => showCustomShortcutBuilderSheet(
+          context,
+          controller: widget.controller,
+        ),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: RcColors.accent.withValues(alpha: 0.58),
+              width: 0.8,
+            ),
+          ),
+          child: const Text(
+            '+ 添加',
+            style: TextStyle(
+              color: Color(0xFFFF7A93),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
       ),
     );
   }

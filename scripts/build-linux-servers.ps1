@@ -36,10 +36,15 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $RustStartSh = (@'
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
-chmod +x ./rc-server-rust
+chmod +x ./rc-server-rust ./stop.sh 2>/dev/null || chmod +x ./rc-server-rust
+
+# Always stop any lingering old instance cleanly before starting
+if [ -x ./stop.sh ]; then
+    ./stop.sh
+fi
 
 export RC_BIND_HOST="${RC_BIND_HOST:-0.0.0.0}"
 export RC_SIGNAL_PORT="${RC_SIGNAL_PORT:-21116}"
@@ -51,24 +56,74 @@ if [ -n "${RC_AUTH_SECRET:-}" ]; then export RC_AUTH_SECRET; fi
 
 mkdir -p logs
 nohup ./rc-server-rust > logs/rc-server-rust.log 2>&1 &
-echo $! > rc-server-rust.pid
-echo "rc-server-rust started (PID=$(cat rc-server-rust.pid)) | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP)"
+PID=$!
+echo "$PID" > rc-server-rust.pid
+
+sleep 1
+if kill -0 "$PID" 2>/dev/null; then
+    echo "rc-server-rust started (PID=$PID) | HTTP/Web=${RC_HTTP_PORT} | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP)"
+    echo "  Web Client : http://<server-ip>:${RC_HTTP_PORT}/web"
+    echo "  Admin UI   : http://<server-ip>:${RC_HTTP_PORT}/admin"
+else
+    rm -f rc-server-rust.pid
+    echo "ERROR: rc-server-rust exited immediately! Recent log:" >&2
+    tail -n 30 logs/rc-server-rust.log >&2 || true
+    exit 1
+fi
 '@) -replace "`r`n", "`n"
 
 $RustStopSh = (@'
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
-if [ -f rc-server-rust.pid ]; then
-    PID=$(cat rc-server-rust.pid)
-    kill "$PID" 2>/dev/null || true
-    rm -f rc-server-rust.pid
-    echo "rc-server-rust stopped (PID=$PID)"
-else
-    pkill -f "./rc-server-rust" 2>/dev/null || true
-    echo "rc-server-rust stop signal sent"
+
+# If a systemd service is actively managing rc-server-rust, stop it first so it does not auto-restart
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet rc-server-rust 2>/dev/null; then
+    systemctl stop rc-server-rust 2>/dev/null || echo "WARN: rc-server-rust systemd service is active; run 'sudo systemctl stop rc-server-rust' if needed."
 fi
+
+collect_pids() {
+    local list=""
+    if [ -f rc-server-rust.pid ]; then
+        local p
+        p="$(tr -dc '0-9' < rc-server-rust.pid || true)"
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            list="$p"
+        fi
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        local extra
+        extra="$(pgrep -x rc-server-rust 2>/dev/null || true)"
+        if [ -n "$extra" ]; then
+            list="$list $extra"
+        fi
+    fi
+    echo "$list" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' '
+}
+
+PIDS="$(collect_pids)"
+if [ -n "${PIDS// /}" ]; then
+    echo "Stopping rc-server-rust (PIDs: $PIDS)..."
+    kill $PIDS 2>/dev/null || true
+    for _ in $(seq 1 25); do
+        REMAIN="$(collect_pids)"
+        if [ -z "${REMAIN// /}" ]; then
+            break
+        fi
+        sleep 0.2
+    done
+    REMAIN="$(collect_pids)"
+    if [ -n "${REMAIN// /}" ]; then
+        echo "Force killing remaining rc-server-rust (PIDs: $REMAIN)..."
+        kill -9 $REMAIN 2>/dev/null || true
+        sleep 0.5
+    fi
+    echo "rc-server-rust stopped."
+else
+    echo "rc-server-rust is not running."
+fi
+rm -f rc-server-rust.pid
 '@) -replace "`r`n", "`n"
 
 $RustService = (@'
@@ -102,9 +157,15 @@ Copy-Item "$RootDir\server-java\rc-web\target\rc-web-1.0.0.jar" "$JavaPkgDir\rc-
 
 $JavaStartSh = (@'
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+chmod +x ./stop.sh 2>/dev/null || true
+
+# Always stop any lingering old instance cleanly before starting
+if [ -x ./stop.sh ]; then
+    ./stop.sh
+fi
 
 export RC_BIND_HOST="${RC_BIND_HOST:-}"
 export RC_SIGNAL_PORT="${RC_SIGNAL_PORT:-21116}"
@@ -117,24 +178,73 @@ JAVA_OPTS="${JAVA_OPTS:--Xms256m -Xmx512m -XX:+UseG1GC}"
 
 mkdir -p logs
 nohup java $JAVA_OPTS -jar rc-web-1.0.0.jar > logs/stdout.log 2>&1 &
-echo $! > rc-server-java.pid
-echo "rc-server-java started (PID=$(cat rc-server-java.pid)) | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP) | HTTP=${RC_HTTP_PORT}"
+PID=$!
+echo "$PID" > rc-server-java.pid
+
+sleep 2
+if kill -0 "$PID" 2>/dev/null; then
+    echo "rc-server-java started (PID=$PID) | HTTP/Web=${RC_HTTP_PORT} | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP)"
+    echo "  Web Client : http://<server-ip>:${RC_HTTP_PORT}/web"
+    echo "  Admin UI   : http://<server-ip>:${RC_HTTP_PORT}/admin"
+else
+    rm -f rc-server-java.pid
+    echo "ERROR: rc-server-java exited immediately! Recent log:" >&2
+    tail -n 30 logs/stdout.log >&2 || true
+    exit 1
+fi
 '@) -replace "`r`n", "`n"
 
 $JavaStopSh = (@'
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
-if [ -f rc-server-java.pid ]; then
-    PID=$(cat rc-server-java.pid)
-    kill "$PID" 2>/dev/null || true
-    rm -f rc-server-java.pid
-    echo "rc-server-java stopped (PID=$PID)"
-else
-    pkill -f "rc-web-1.0.0.jar" 2>/dev/null || true
-    echo "rc-server-java stop signal sent"
+
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet rc-server-java 2>/dev/null; then
+    systemctl stop rc-server-java 2>/dev/null || echo "WARN: rc-server-java systemd service is active; run 'sudo systemctl stop rc-server-java' if needed."
 fi
+
+collect_pids() {
+    local list=""
+    if [ -f rc-server-java.pid ]; then
+        local p
+        p="$(tr -dc '0-9' < rc-server-java.pid || true)"
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            list="$p"
+        fi
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        local extra
+        extra="$(pgrep -f "rc-web-1.0.0.jar" 2>/dev/null || true)"
+        if [ -n "$extra" ]; then
+            list="$list $extra"
+        fi
+    fi
+    echo "$list" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' '
+}
+
+PIDS="$(collect_pids)"
+if [ -n "${PIDS// /}" ]; then
+    echo "Stopping rc-server-java (PIDs: $PIDS)..."
+    kill $PIDS 2>/dev/null || true
+    for _ in $(seq 1 30); do
+        REMAIN="$(collect_pids)"
+        if [ -z "${REMAIN// /}" ]; then
+            break
+        fi
+        sleep 0.2
+    done
+    REMAIN="$(collect_pids)"
+    if [ -n "${REMAIN// /}" ]; then
+        echo "Force killing remaining rc-server-java (PIDs: $REMAIN)..."
+        kill -9 $REMAIN 2>/dev/null || true
+        sleep 0.5
+    fi
+    echo "rc-server-java stopped."
+else
+    echo "rc-server-java is not running."
+fi
+rm -f rc-server-java.pid
 '@) -replace "`r`n", "`n"
 
 $JavaService = (@'

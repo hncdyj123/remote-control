@@ -2,18 +2,24 @@
   "name": "灵犀控 Web",
   "short_name": "灵犀控",
   "description": "灵犀控跨平台远程控制网页版（PWA 免签名永久可用）",
-  "start_url": "/web/",
-  "scope": "/web/",
+  "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#141418",
   "theme_color": "#141418",
   "icons": [
     {
+      "src": "/web/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
       "src": "/web/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

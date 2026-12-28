@@ -373,8 +373,8 @@ pub async fn handle_http_conn(
         }
     }
 
-    // Embedded lightweight Admin Web UI
-    if req.method == "GET" && (req.path == "/" || req.path == "/admin" || req.path == "/admin/") {
+    // Embedded lightweight Admin Web UI (dedicated to /admin)
+    if req.method == "GET" && (req.path == "/admin" || req.path == "/admin/") {
         return write_http_response(
             &mut stream,
             "HTTP/1.1 200 OK",

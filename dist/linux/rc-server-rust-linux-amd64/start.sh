@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
-chmod +x ./rc-server-rust
+chmod +x ./rc-server-rust ./stop.sh 2>/dev/null || chmod +x ./rc-server-rust
+
+# Always stop any lingering old instance cleanly before starting
+if [ -x ./stop.sh ]; then
+    ./stop.sh
+fi
 
 export RC_BIND_HOST="${RC_BIND_HOST:-0.0.0.0}"
 export RC_SIGNAL_PORT="${RC_SIGNAL_PORT:-21116}"
@@ -14,5 +19,17 @@ if [ -n "${RC_AUTH_SECRET:-}" ]; then export RC_AUTH_SECRET; fi
 
 mkdir -p logs
 nohup ./rc-server-rust > logs/rc-server-rust.log 2>&1 &
-echo $! > rc-server-rust.pid
-echo "rc-server-rust started (PID=$(cat rc-server-rust.pid)) | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP)"
+PID=$!
+echo "$PID" > rc-server-rust.pid
+
+sleep 1
+if kill -0 "$PID" 2>/dev/null; then
+    echo "rc-server-rust started (PID=$PID) | HTTP/Web=${RC_HTTP_PORT} | Signal=${RC_SIGNAL_PORT} (TCP/UDP) | Relay=${RC_RELAY_PORT} (TCP)"
+    echo "  Web Client : http://<server-ip>:${RC_HTTP_PORT}/web"
+    echo "  Admin UI   : http://<server-ip>:${RC_HTTP_PORT}/admin"
+else
+    rm -f rc-server-rust.pid
+    echo "ERROR: rc-server-rust exited immediately! Recent log:" >&2
+    tail -n 30 logs/rc-server-rust.log >&2 || true
+    exit 1
+fi

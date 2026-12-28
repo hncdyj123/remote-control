@@ -50,6 +50,7 @@ const ui = {
   remoteH: 720,
   lastMoveMs: 0,
   mouseWheelOpen: false,
+  lastUiTapMs: 0,
   feedbackTimer: null,
   toastTimer: null,
   sheetType: null,
@@ -496,11 +497,40 @@ function throttledMove(nx, ny, force = false) {
 // ============================================================================
 function initCanvasInteractions() {
   const stage = $('canvasStage');
+  const viewerEl = $('viewerView');
+
+  // Block iOS Safari proprietary pinch-zoom on the viewer UI
+  ['gesturestart', 'gesturechange', 'gestureend'].forEach((evtName) => {
+    viewerEl.addEventListener(evtName, (ev) => {
+      if (client.session) ev.preventDefault();
+    }, { passive: false });
+  });
+
+  // Prevent Safari edge-swipe back/forward & pull-to-refresh on the viewer root
+  viewerEl.addEventListener('touchmove', (ev) => {
+    if (!client.session) return;
+    if (ev.target === stage || ev.target === $('remoteCanvas') || ev.target === viewerEl) {
+      ev.preventDefault();
+    }
+  }, { passive: false });
+
+  // Keep viewport pinned at (0, 0) when iOS Safari keyboard/bars resize visualViewport
+  if (window.visualViewport) {
+    const onVpChange = () => {
+      if (client.session) {
+        window.scrollTo(0, 0);
+        layoutCanvas();
+      }
+    };
+    window.visualViewport.addEventListener('resize', onVpChange);
+    window.visualViewport.addEventListener('scroll', onVpChange);
+  }
 
   // --- Touch gestures (Mobile Safari / Android Chrome) ---
   let activeTouches = new Map();
   let maxTouchCount = 0;
   let moved = false;
+  let ignoreTap = false;
   let lastSingleX = 0;
   let lastSingleY = 0;
   let lastTapMs = 0;
@@ -517,6 +547,13 @@ function initCanvasInteractions() {
     ev.preventDefault();
     if (ui.mouseWheelOpen) toggleMouseWheel(false);
 
+    // Guard against accidental clicks when brushing iOS bottom Home-Indicator / Safari bar
+    const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const firstTouch = ev.touches[0];
+    const inBottomGuard = firstTouch && (vh - firstTouch.clientY < 16);
+    const recentUiTap = (Date.now() - ui.lastUiTapMs) < 200;
+    ignoreTap = Boolean(inBottomGuard || recentUiTap);
+
     for (const t of ev.changedTouches) {
       activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
     }
@@ -527,7 +564,7 @@ function initCanvasInteractions() {
       lastSingleX = t.clientX;
       lastSingleY = t.clientY;
       moved = false;
-      if (ui.touchMode === 'direct') {
+      if (ui.touchMode === 'direct' && !ignoreTap) {
         const { nx, ny } = screenToNorm(t.clientX, t.clientY);
         ui.cursorX = nx;
         ui.cursorY = ny;
@@ -618,7 +655,7 @@ function initCanvasInteractions() {
       if (directDragging) {
         client.sendPointerButton(ui.cursorX, ui.cursorY, 0, false);
         directDragging = false;
-      } else if (maxTouchCount === 1 && !moved && ui.touchMode === 'trackpad') {
+      } else if (!ignoreTap && maxTouchCount === 1 && !moved && ui.touchMode === 'trackpad') {
         const now = Date.now();
         if (now - lastTapMs < 260) {
           client.sendDoubleClick(ui.cursorX, ui.cursorY);
@@ -627,10 +664,11 @@ function initCanvasInteractions() {
           client.sendClick(ui.cursorX, ui.cursorY, 0);
           lastTapMs = now;
         }
-      } else if (maxTouchCount === 2 && !moved) {
+      } else if (!ignoreTap && maxTouchCount === 2 && !moved) {
         client.sendClick(ui.cursorX, ui.cursorY, 1);
       }
       maxTouchCount = 0;
+      ignoreTap = false;
     }
   }, { passive: false });
 
@@ -1577,6 +1615,88 @@ function handleRemoteClipboard(text) {
 // ============================================================================
 // UI Helpers & Event Wiring
 // ============================================================================
+function isStandalonePwa() {
+  return window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true;
+}
+
+function isIosSafari() {
+  return /iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+function syncFullscreenBtn() {
+  const btn = $('btnHudFullscreen');
+  if (!btn) return;
+  const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+  if (fsActive) {
+    btn.textContent = '⛶ 退出全屏';
+    btn.classList.add('active');
+  } else if (isIosSafari() && isStandalonePwa()) {
+    btn.textContent = '⛶ 纯净';
+    btn.classList.remove('active');
+  } else {
+    btn.textContent = '⛶ 全屏';
+    btn.classList.remove('active');
+  }
+}
+
+function toggleFullscreenOrGuide() {
+  ui.lastUiTapMs = Date.now();
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (fsEl) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) exit.call(document);
+    return;
+  }
+
+  const root = document.documentElement;
+  const reqFs = root.requestFullscreen || root.webkitRequestFullscreen;
+  if (reqFs && !isIosSafari()) {
+    Promise.resolve(reqFs.call(root)).catch(() => {
+      ui.hudVisible = false;
+      syncDockUi();
+      showFeedback('已隐藏工具栏进入全屏');
+    });
+    return;
+  }
+
+  // On iPhone already launched from Home Screen (true fullscreen PWA), collapse HUD for 100% pure canvas
+  if (isIosSafari() && isStandalonePwa()) {
+    ui.hudVisible = false;
+    syncDockUi();
+    showFeedback('已进入纯净全屏，点右上角可恢复工具栏');
+    return;
+  }
+
+  // On iPhone normal Safari tab: Apple blocks Fullscreen API; guide user to 1-time Add to Home Screen
+  openSheet('ios_fs_guide', (sheet) => {
+    sheet.innerHTML = `
+      <div class="sheet-grabber"></div>
+      <div class="sheet-nav">
+        <span style="width:44px"></span>
+        <h4>iPhone 真全屏 & 防误触指南</h4>
+        <button id="fsDone" class="sheet-nav-btn primary" type="button">知道了</button>
+      </div>
+      <div class="sheet-body" style="font-size:13.5px;line-height:1.65;color:rgba(255,255,255,0.88)">
+        <p style="margin:0 0 10px">苹果系统限制普通 Safari 标签页无法隐藏底部地址栏。只需操作一次即可变成<strong>真正的独立全屏 App（且永不掉签）</strong>：</p>
+        <div class="sheet-group-card" style="padding:12px 14px;margin-bottom:14px">
+          <div style="margin-bottom:8px"><strong>第 1 步：</strong>点击 Safari 底部中间的 <strong>「分享 ⬆」</strong> 按钮</div>
+          <div style="margin-bottom:8px"><strong>第 2 步：</strong>向上滑菜单，点击 <strong>「添加到主屏幕」</strong></div>
+          <div><strong>第 3 步：</strong>回到手机桌面点击 <strong>「灵犀控」</strong> 图标打开 → 自动真全屏、彻底告别 Safari 地址栏和手势误触！</div>
+        </div>
+        <button id="fsHideHudNow" class="btn-primary" type="button">先隐藏当前工具栏（最大化画面）</button>
+      </div>
+    `;
+    sheet.querySelector('#fsDone').onclick = () => closeSheet();
+    sheet.querySelector('#fsHideHudNow').onclick = () => {
+      closeSheet();
+      ui.hudVisible = false;
+      syncDockUi();
+      showFeedback('已隐藏工具栏，点右上角恢复');
+    };
+  });
+}
+
 function syncDockUi() {
   $('dockMode').textContent = ui.touchMode === 'trackpad' ? '🖱 触控板' : '👆 直触';
   $('dockShortcut').classList.toggle('active', ui.shortcutOpen);
@@ -1585,6 +1705,8 @@ function syncDockUi() {
   $('viewerTopHud').classList.toggle('hidden', !ui.hudVisible);
   $('viewerBottomStack').classList.toggle('hidden', !ui.hudVisible);
   $('btnHudRestore').classList.toggle('hidden', ui.hudVisible);
+  $('mouseDockBtn').classList.toggle('raised', ui.hudVisible && ui.shortcutOpen);
+  syncFullscreenBtn();
 }
 
 function escapeHtml(s) {
@@ -1661,7 +1783,16 @@ function bootstrap() {
   });
 
   // Viewer HUD & Dock
-  $('btnHudQuality').onclick = () => openQualitySheet();
+  document.addEventListener('fullscreenchange', () => {
+    syncFullscreenBtn();
+    if (client.session) layoutCanvas();
+  });
+  document.addEventListener('webkitfullscreenchange', () => {
+    syncFullscreenBtn();
+    if (client.session) layoutCanvas();
+  });
+  $('btnHudFullscreen').onclick = () => toggleFullscreenOrGuide();
+  $('btnHudQuality').onclick = () => { ui.lastUiTapMs = Date.now(); openQualitySheet(); };
   $('btnHudMonitor').onclick = () => {
     const sess = client.session;
     if (!sess || sess.monitors.length <= 1) return;
@@ -1681,8 +1812,8 @@ function bootstrap() {
     renderFileSheet();
   };
   $('btnHudHideKbd').onclick = () => closeIme();
-  $('btnHudCollapse').onclick = () => { ui.hudVisible = false; syncDockUi(); };
-  $('btnHudRestore').onclick = () => { ui.hudVisible = true; syncDockUi(); };
+  $('btnHudCollapse').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = false; syncDockUi(); };
+  $('btnHudRestore').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = true; syncDockUi(); };
   $('btnHudDisconnect').onclick = () => {
     if (window.confirm('确定断开当前远程控制会话？')) {
       client.disconnectSession(true);

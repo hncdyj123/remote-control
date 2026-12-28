@@ -13,21 +13,21 @@ import org.springframework.web.bind.annotation.GetMapping;
 public class AdminPageController {
 
     /**
-     * 将根路径与 /admin 转发至内置管理后台单页.
+     * 将 /admin 转发至内置管理后台单页.
      *
      * @return 静态页面转发路径
      */
-    @GetMapping({"/", "/admin"})
+    @GetMapping({"/admin", "/admin/"})
     public String adminPage() {
         return "forward:/admin.html";
     }
 
     /**
-     * 将 /web 与 /web/ 转发至内置网页版远程控制客户端（PWA）.
+     * 将根路径 / 与 /web 转发至内置网页版远程控制客户端（PWA）.
      *
      * @return 静态页面转发路径
      */
-    @GetMapping({"/web", "/web/"})
+    @GetMapping({"/", "/web", "/web/"})
     public String webClientPage() {
         return "forward:/web/index.html";
     }

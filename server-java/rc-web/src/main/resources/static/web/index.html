@@ -3,14 +3,16 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="灵犀控">
+  <meta name="format-detection" content="telephone=no">
   <meta name="theme-color" content="#141418">
   <title>灵犀控 Web · 远程控制</title>
   <link rel="manifest" href="/web/manifest.json">
   <link rel="icon" href="/web/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/web/icon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/web/apple-touch-icon.png">
   <link rel="stylesheet" href="/web/style.css">
 </head>
 <body>
@@ -37,6 +39,7 @@
       <button id="btnLogin" class="btn-primary">登录</button>
       <div style="text-align:center">
         <button id="btnToggleServerUrl" class="link-toggle" type="button">自定义服务器地址</button>
+        <a href="/admin" class="link-toggle" style="margin-left:14px">管理员后台</a>
       </div>
       <div id="loginErr" class="err-text"></div>
     </div>
@@ -153,13 +156,14 @@
         <strong id="hudPeerName">远程主机</strong>
         <span id="hudMetrics" style="color:rgba(235,235,245,0.72)">WS · --ms · --FPS</span>
       </div>
-      <div class="hud-pill">
+      <div class="hud-pill hud-actions">
+        <button id="btnHudFullscreen" class="hud-btn" type="button">⛶ 全屏</button>
         <button id="btnHudQuality" class="hud-btn" type="button">1080P</button>
         <button id="btnHudMonitor" class="hud-btn hidden" type="button">屏1</button>
         <button id="btnHudAudio" class="hud-btn" type="button">🔇</button>
-        <button id="btnHudFiles" class="hud-btn" type="button">📁 文件</button>
+        <button id="btnHudFiles" class="hud-btn" type="button">📁</button>
         <button id="btnHudHideKbd" class="hud-btn active hidden" type="button">⌨ 收起</button>
-        <button id="btnHudCollapse" class="hud-btn" type="button">收起</button>
+        <button id="btnHudCollapse" class="hud-btn" type="button">隐藏栏</button>
         <button id="btnHudDisconnect" class="hud-btn danger" type="button">断开</button>
       </div>
     </div>

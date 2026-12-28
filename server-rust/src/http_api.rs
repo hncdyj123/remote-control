@@ -7,11 +7,14 @@ use tokio::net::TcpStream;
 
 use crate::admin_ui::ADMIN_HTML;
 use crate::auth_store::verify_password;
-use crate::protocol::normalize_device_id;
+use crate::protocol::{normalize_device_id, MAX_SIGNAL_FRAME_LEN};
 use crate::token::{issue_access_token, verify_access_token, AccessClaims, ACCESS_TOKEN_TTL_MS};
+use crate::web_ui::lookup_web_asset;
+use crate::ws_bridge::upgrade_and_bridge;
 use crate::{AppState, ServerStatusVO};
 
 const MAX_HTTP_REQ_BYTES: usize = 64 * 1024;
+const MAX_WS_RELAY_FRAME_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct AjaxResult<T: Serialize> {
@@ -126,7 +129,10 @@ struct AdminDeviceVO {
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    query: String,
     auth_header: Option<String>,
+    upgrade_header: Option<String>,
+    sec_ws_key: Option<String>,
     body: Vec<u8>,
 }
 
@@ -158,10 +164,15 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_uppercase();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path.to_string(), String::new()),
+    };
 
     let mut content_len: usize = 0;
     let mut auth_header: Option<String> = None;
+    let mut upgrade_header: Option<String> = None;
+    let mut sec_ws_key: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -170,6 +181,10 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
                 content_len = val.parse::<usize>().unwrap_or(0);
             } else if key == "authorization" {
                 auth_header = Some(val.to_string());
+            } else if key == "upgrade" {
+                upgrade_header = Some(val.to_ascii_lowercase());
+            } else if key == "sec-websocket-key" {
+                sec_ws_key = Some(val.to_string());
             }
         }
     }
@@ -195,9 +210,23 @@ async fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<Par
     Ok(Some(ParsedHttpRequest {
         method,
         path,
+        query,
         auth_header,
+        upgrade_header,
+        sec_ws_key,
         body: raw[header_end..body_end].to_vec(),
     }))
+}
+
+fn extract_query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(url_decode_segment(v));
+            }
+        }
+    }
+    None
 }
 
 fn ok_json<T: Serialize>(data: T) -> (&'static str, String) {
@@ -298,6 +327,50 @@ pub async fn handle_http_conn(
 
     if req.method == "OPTIONS" {
         return write_http_response(&mut stream, "HTTP/1.1 204 No Content", "text/plain", b"").await;
+    }
+
+    // WebSocket Bridge endpoints: /ws/signal and /ws/relay (authenticated before bridging)
+    if req.method == "GET"
+        && (req.path == "/ws/signal" || req.path == "/ws/relay")
+        && req.upgrade_header.as_deref() == Some("websocket")
+    {
+        let Some(ws_key) = req.sec_ws_key.as_deref() else {
+            let (st, body) = err_json("HTTP/1.1 400 Bad Request", 400, "缺少 Sec-WebSocket-Key");
+            return write_http_response(&mut stream, st, "application/json; charset=utf-8", body.as_bytes()).await;
+        };
+        let token_opt = extract_query_param(&req.query, "token").or_else(|| req.auth_header.clone());
+        if let Err((st, body)) = authenticate_bearer(token_opt.as_deref(), &state).await {
+            state.ip_guard.write().await.record_failure(peer_addr.ip());
+            return write_http_response(&mut stream, st, "application/json; charset=utf-8", body.as_bytes()).await;
+        }
+        let is_signal = req.path == "/ws/signal";
+        let target_port = if is_signal {
+            state.args.signal_port
+        } else {
+            state.args.relay_port
+        };
+        let max_len = if is_signal {
+            MAX_SIGNAL_FRAME_LEN
+        } else {
+            MAX_WS_RELAY_FRAME_LEN
+        };
+        return upgrade_and_bridge(
+            stream,
+            peer_addr,
+            ws_key,
+            target_port,
+            max_len,
+            is_signal,
+            if is_signal { "signal" } else { "relay" },
+        )
+        .await;
+    }
+
+    // Embedded PWA Web Client under /web
+    if req.method == "GET" {
+        if let Some((content_type, bytes)) = lookup_web_asset(&req.path) {
+            return write_http_response(&mut stream, "HTTP/1.1 200 OK", content_type, bytes).await;
+        }
     }
 
     // Embedded lightweight Admin Web UI

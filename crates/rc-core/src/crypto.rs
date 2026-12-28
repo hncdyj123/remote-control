@@ -204,4 +204,20 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn web_client_e2ee_vector_interop() {
+        let key = hex::decode("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+            .unwrap();
+        let cipher = SessionCipher::from_key_bytes(&key);
+        let packet = cipher.encrypt(1, b"hello-web-e2ee").unwrap();
+        assert_eq!(
+            hex::encode(&packet),
+            "0100000000000000010cdebfc0136d8ceff5be219eba6d1e048241c3581497d815fcf1f250a50d"
+        );
+        assert_eq!(
+            build_auth_proof("sess-1", "123456789", "A7K3M9"),
+            "1949fb6fe1c3f6e30eb6c2639380492e0e61feca1b5747b8fd49d3dc1d0111a7"
+        );
+    }
 }

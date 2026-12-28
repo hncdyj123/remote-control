@@ -3,6 +3,8 @@ mod auth_store;
 mod http_api;
 mod protocol;
 mod token;
+mod web_ui;
+mod ws_bridge;
 
 use auth_store::{AuthStore, IpGuard};
 use clap::Parser;

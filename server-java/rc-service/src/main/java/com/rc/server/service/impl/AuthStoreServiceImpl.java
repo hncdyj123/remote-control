@@ -21,6 +21,8 @@ import com.rc.server.service.AuthStoreService;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.Resource;
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -612,7 +614,7 @@ public class AuthStoreServiceImpl implements AuthStoreService {
 
     @Override
     public boolean isIpBanned(String ip) {
-        if (blankText(ip)) {
+        if (blankText(ip) || checkLoopbackIp(ip)) {
             return false;
         }
         GuardCounter counter = scanGuardMap.get(ip);
@@ -624,7 +626,7 @@ public class AuthStoreServiceImpl implements AuthStoreService {
 
     @Override
     public void recordAuthFailure(String ip) {
-        if (blankText(ip)) {
+        if (blankText(ip) || checkLoopbackIp(ip)) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -754,6 +756,15 @@ public class AuthStoreServiceImpl implements AuthStoreService {
 
     private boolean blankText(String str) {
         return str == null || str.trim().isEmpty();
+    }
+
+    private boolean checkLoopbackIp(String ip) {
+        try {
+            return InetAddress.getByName(ip.trim()).isLoopbackAddress();
+        } catch (UnknownHostException ex) {
+            log.debug("解析客户端 IP 失败，按非回环处理: ip={}", ip);
+            return false;
+        }
     }
 
     private static final class GuardCounter {

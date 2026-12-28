@@ -4,7 +4,7 @@ import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.GetMapping;
 
 /**
- * 轻量管理后台页面路由控制器.
+ * 轻量管理后台与网页版客户端页面路由控制器.
  *
  * @author rc-team
  * @since 2026/11/30
@@ -20,5 +20,15 @@ public class AdminPageController {
     @GetMapping({"/", "/admin"})
     public String adminPage() {
         return "forward:/admin.html";
+    }
+
+    /**
+     * 将 /web 与 /web/ 转发至内置网页版远程控制客户端（PWA）.
+     *
+     * @return 静态页面转发路径
+     */
+    @GetMapping({"/web", "/web/"})
+    public String webClientPage() {
+        return "forward:/web/index.html";
     }
 }

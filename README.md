@@ -293,12 +293,36 @@ cat logs/stdout.log
 
 ---
 
-## Web 管理后台与 HTTP 接口
+## 网页版客户端（PWA / WebSocket 免签名永久可用）
 
-启动服务端后，在浏览器打开 `http://<server-ip>:21115/admin` 即可登录管理后台，进行用户管理、设备绑定/备注/禁用与强制下线。常用接口如下（除登录外均需请求头 `Authorization: Bearer <accessToken>`）：
+Rust 与 Java 双服务端均内置了网页版主控端（源码位于 [`client-web/`](./client-web/)），通过现有 **`21115`** 端口的 WebSocket 桥接（`/ws/signal`、`/ws/relay`）与 Windows 被控端建立 **X25519 + ChaCha20-Poly1305 端到端加密**会话，**无需额外开放防火墙端口**，也不依赖 Apple ID 自签名：
+
+- **访问入口**：浏览器打开 `http://<server-ip>:21115/web`（配域名反代 HTTPS 时为 `https://<domain>/web`）
+- **iPhone 永久免签名用法**：在 iOS Safari 打开 `/web` → 点击底部「分享」→「**添加到主屏幕**」，即可像原生 App 一样全屏运行、永不掉签。
+- **已齐平功能**：账号登录与同账号设备管理、Tile-JPEG 硬件加速画布渲染、触控板/直触/双指缩放、飞梭滚轮、方案 A 分组毛玻璃自定义快捷键与多步宏、系统键盘直输、多屏切换、画质/帧率切换、剪贴板互通、双向文件传输、IMA-ADPCM 远程音频回传。
+- **可选 Nginx HTTPS / WSS 反代示例**（启用 HTTPS 后 iOS 剪贴板一键读取更顺畅）：
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:21115;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_read_timeout 3600s;
+  }
+  ```
+
+---
+
+## Web 管理后台与 HTTP / WebSocket 接口
+
+启动服务端后，在浏览器打开 `http://<server-ip>:21115/admin` 即可登录管理后台，进行用户管理、设备绑定/备注/禁用与强制下线。常用接口如下（除登录与静态页外均需请求头 `Authorization: Bearer <accessToken>` 或 `?token=<accessToken>`）：
 
 | 方法 | 路径 | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/web` | 公开 | 内置网页版远程控制客户端（PWA，支持 iOS 添加到主屏幕） |
+| `WS` | `/ws/signal` | 已登录 | WebSocket 信令桥接通道（透传至本机 `21116`） |
+| `WS` | `/ws/relay` | 已登录 | WebSocket 加密中继桥接通道（透传至本机 `21117`） |
 | `GET` | `/admin` | 公开 | 内置单页 Web 管理后台 |
 | `POST` | `/api/auth/login` | 公开 | 账号密码登录，返回 Token 及服务端下发的信令/中继端口 |
 | `GET` | `/api/auth/me` | 已登录 | 获取当前登录账号信息 |

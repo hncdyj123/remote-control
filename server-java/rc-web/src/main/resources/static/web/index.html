@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="灵犀控">
+  <meta name="theme-color" content="#141418">
+  <title>灵犀控 Web · 远程控制</title>
+  <link rel="manifest" href="/web/manifest.json">
+  <link rel="icon" href="/web/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/web/icon.svg">
+  <link rel="stylesheet" href="/web/style.css">
+</head>
+<body>
+  <!-- ==================== Login View ==================== -->
+  <section id="loginView" class="login-view">
+    <div class="login-card">
+      <div class="brand-head">
+        <img class="brand-icon" src="/web/icon.svg" alt="灵犀控">
+        <h1>灵犀控 Web</h1>
+        <p>浏览器免安装 · WebSocket 端到端加密远控</p>
+      </div>
+      <div class="field">
+        <label>用户名</label>
+        <input id="loginUsername" class="input-box" autocomplete="username" placeholder="请输入账号">
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input id="loginPassword" class="input-box" type="password" autocomplete="current-password" placeholder="请输入密码">
+      </div>
+      <div id="customServerWrap" class="field hidden">
+        <label>服务器地址（默认当前访问地址）</label>
+        <input id="loginServerUrl" class="input-box" placeholder="http://服务器IP:21115">
+      </div>
+      <button id="btnLogin" class="btn-primary">登录</button>
+      <div style="text-align:center">
+        <button id="btnToggleServerUrl" class="link-toggle" type="button">自定义服务器地址</button>
+      </div>
+      <div id="loginErr" class="err-text"></div>
+    </div>
+
+    <div id="iosPwaTip" class="pwa-tip hidden">
+      <strong>iPhone 永久免签名技巧：</strong>在 Safari 底部点「分享」图标 → 选择「<strong>添加到主屏幕</strong>」，以后从桌面打开即全屏 App 体验，<strong>永不掉签</strong>。
+    </div>
+  </section>
+
+  <!-- ==================== Home Shell ==================== -->
+  <section id="homeView" class="home-view hidden">
+    <header class="home-header">
+      <div class="home-title">
+        <img src="/web/icon.svg" alt="">
+        <span>灵犀控</span>
+      </div>
+      <div class="status-badge">
+        <span id="signalDot" class="dot"></span>
+        <span id="signalText">连接中...</span>
+      </div>
+    </header>
+
+    <main class="home-body">
+      <!-- Tab 1: Remote Assist -->
+      <div id="tabAssist">
+        <div class="card">
+          <h3>远程控制设备</h3>
+          <div class="field">
+            <label>伙伴识别码（9 位数字）</label>
+            <input id="connectPeerId" class="input-box" inputmode="numeric" placeholder="例如：480 218 161">
+          </div>
+          <div class="field">
+            <label>验证码（一次性验证码或长期密码；同账号授权可留空）</label>
+            <input id="connectCode" class="input-box" type="password" placeholder="请输入验证码">
+          </div>
+          <button id="btnConnectNow" class="btn-primary">立即发起远程控制</button>
+          <div id="connectErr" class="err-text"></div>
+        </div>
+
+        <div class="card">
+          <h3>
+            我的在线设备
+            <button id="btnQuickRefresh" class="btn-ghost" type="button">刷新</button>
+          </h3>
+          <div id="quickOnlineList"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Account Devices -->
+      <div id="tabDevices" class="hidden">
+        <div class="card">
+          <h3>
+            账号下全部设备
+            <button id="btnRefreshDevices" class="btn-ghost" type="button">刷新列表</button>
+          </h3>
+          <div id="accountDevicesList"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Settings -->
+      <div id="tabSettings" class="hidden">
+        <div class="card">
+          <h3>本机与账号信息</h3>
+          <div class="kv-row"><span class="k">当前账号</span><span id="setUsername" class="v">-</span></div>
+          <div class="kv-row"><span class="k">网页端识别码</span><span id="setDeviceId" class="v">-</span></div>
+          <div class="kv-row"><span class="k">服务器地址</span><span id="setServerUrl" class="v">-</span></div>
+          <div class="kv-row"><span class="k">传输通道</span><span class="v">WebSocket 端到端加密中继</span></div>
+        </div>
+
+        <div class="card">
+          <h3>外观主题</h3>
+          <div class="seg-control" id="themeSeg">
+            <button type="button" data-theme="system">跟随系统</button>
+            <button type="button" data-theme="light">浅色</button>
+            <button type="button" data-theme="dark">深色</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>账号操作</h3>
+          <div style="display:flex;gap:10px">
+            <button id="btnManageShortcutsSettings" class="btn-ghost" style="flex:1" type="button">管理自定义快捷键</button>
+            <button id="btnLogout" class="btn-danger-outline" style="flex:1" type="button">退出登录</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <nav class="home-nav">
+      <button class="nav-item active" data-tab="assist" type="button">
+        <span class="ico">🖥</span><span>远程协助</span>
+      </button>
+      <button class="nav-item" data-tab="devices" type="button">
+        <span class="ico">💻</span><span>设备列表</span>
+      </button>
+      <button class="nav-item" data-tab="settings" type="button">
+        <span class="ico">⚙</span><span>设置</span>
+      </button>
+    </nav>
+  </section>
+
+  <!-- ==================== Remote Viewer ==================== -->
+  <section id="viewerView" class="viewer-view hidden">
+    <div id="canvasStage" class="canvas-stage">
+      <canvas id="remoteCanvas"></canvas>
+      <svg id="virtualCursor" class="virtual-cursor" viewBox="0 0 24 24">
+        <path d="M4 2 L4 20 L9.5 14.8 L13.2 21.5 L15.8 20.1 L12.2 13.5 L19 13.5 Z" fill="#FFFFFF" stroke="#111111" stroke-width="1.6" stroke-linejoin="round"/>
+      </svg>
+    </div>
+
+    <!-- Top Floating HUD -->
+    <div id="viewerTopHud" class="viewer-top-hud">
+      <div class="hud-pill">
+        <strong id="hudPeerName">远程主机</strong>
+        <span id="hudMetrics" style="color:rgba(235,235,245,0.72)">WS · --ms · --FPS</span>
+      </div>
+      <div class="hud-pill">
+        <button id="btnHudQuality" class="hud-btn" type="button">1080P</button>
+        <button id="btnHudMonitor" class="hud-btn hidden" type="button">屏1</button>
+        <button id="btnHudAudio" class="hud-btn" type="button">🔇</button>
+        <button id="btnHudFiles" class="hud-btn" type="button">📁 文件</button>
+        <button id="btnHudHideKbd" class="hud-btn active hidden" type="button">⌨ 收起</button>
+        <button id="btnHudCollapse" class="hud-btn" type="button">收起</button>
+        <button id="btnHudDisconnect" class="hud-btn danger" type="button">断开</button>
+      </div>
+    </div>
+
+    <button id="btnHudRestore" class="hud-restore-btn hidden" type="button">展开工具栏</button>
+
+    <div id="feedbackPill" class="feedback-pill hidden">
+      <span class="feedback-dot"></span>
+      <span id="feedbackText"></span>
+    </div>
+
+    <div id="peerBusyBanner" class="busy-banner hidden">被控端用户正在使用键鼠，已暂停远控输入</div>
+
+    <!-- Bottom Floating Scheme A Shortcut Strip + 6-Button Dock -->
+    <div id="viewerBottomStack" class="viewer-bottom-stack">
+      <div id="shortcutStrip" class="shortcut-strip hidden"></div>
+      <div class="dock-bar">
+        <button id="dockMode" class="dock-chip active" type="button">🖱 触控板</button>
+        <button id="dockInput" class="dock-chip" type="button">⌨ 输入</button>
+        <button id="dockRightClick" class="dock-chip" type="button">👆 右键</button>
+        <button id="dockShortcut" class="dock-chip" type="button">⚡ 快捷键</button>
+        <button id="dockClipboard" class="dock-chip" type="button">📋 传剪贴板</button>
+        <button id="dockDragLock" class="dock-chip" type="button">🔒 拖拽锁</button>
+      </div>
+    </div>
+
+    <!-- Floating Edge-Docked Mouse & Rotary Scroll Wheel -->
+    <button id="mouseDockBtn" class="mouse-dock-btn" type="button" title="展开滚轮">🖱</button>
+    <div id="rotaryWheel" class="rotary-wheel hidden">
+      <div class="rotary-ring-visual"></div>
+      <div class="rotary-cue-up">▲</div>
+      <div class="rotary-cue-dn">▼</div>
+      <div id="rotaryKnob" class="rotary-knob" style="left:75px;top:24px"></div>
+      <button id="rotaryCenter" class="rotary-center" type="button">中键</button>
+      <button id="rotaryClose" class="rotary-close" type="button">✕</button>
+    </div>
+
+    <!-- Hidden 1x1 System Keyboard Bridge -->
+    <input id="imeBridge" class="ime-bridge" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send">
+  </section>
+
+  <!-- ==================== Modal Bottom Sheet Host ==================== -->
+  <div id="sheetBackdrop" class="sheet-backdrop hidden"></div>
+
+  <!-- Hidden Upload Input -->
+  <input id="fileUploadInput" type="file" class="hidden">
+
+  <!-- Toast -->
+  <div id="toastEl" class="toast hidden"></div>
+
+  <script type="module" src="/web/app.js"></script>
+</body>
+</html>

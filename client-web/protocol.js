@@ -252,10 +252,15 @@ export class RcWebClient {
 
     this.signalWs = null;
     this.signalConnected = false;
+    this.lastSignalActivityMs = 0;
     this.heartbeatTimer = null;
+    this.heartbeatProbeTimer = null;
     this.reconnectSignalTimer = null;
+    this.signalReadyWaiters = [];
+    this.heartbeatAckWaiters = [];
 
     this.relayWs = null;
+    this.relayReadyTimer = null;
     this.cipher = null;
     this.session = null;
     this.pendingKx = null;
@@ -334,7 +339,7 @@ export class RcWebClient {
   }
 
   connectSignal() {
-    this.closeSignal();
+    this.closeSignal(false);
     if (!this.token) return;
     const url = `${this.getWsBaseUrl()}/ws/signal?token=${encodeURIComponent(this.token)}`;
     const ws = new WebSocket(url);
@@ -342,6 +347,7 @@ export class RcWebClient {
     this.signalWs = ws;
 
     ws.onopen = () => {
+      if (this.signalWs !== ws) return;
       const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
       const isAndroid = /Android/i.test(navigator.userAgent);
       const osName = isIOS ? 'iOS-Web' : isAndroid ? 'Android-Web' : 'Web';
@@ -352,12 +358,13 @@ export class RcWebClient {
         deviceName,
         osName,
         localAddrs: [],
-        version: '1.0.5-web',
+        version: '1.0.6-web',
         authToken: this.token,
       });
     };
 
     ws.onmessage = (ev) => {
+      if (this.signalWs !== ws) return;
       try {
         const text = typeof ev.data === 'string'
           ? ev.data
@@ -370,52 +377,183 @@ export class RcWebClient {
     };
 
     ws.onclose = () => {
+      if (this.signalWs !== ws) return;
+      this.signalWs = null;
       this.signalConnected = false;
       clearInterval(this.heartbeatTimer);
+      clearTimeout(this.heartbeatProbeTimer);
+      this._rejectPendingConnect(new Error('信令连接已断开，正在重连...'));
+      this._flushHeartbeatAckWaiters(false);
       this.cb.onSignalStatus?.(false);
       if (this.token) {
         clearTimeout(this.reconnectSignalTimer);
-        this.reconnectSignalTimer = setTimeout(() => this.connectSignal(), 3000);
+        this.reconnectSignalTimer = setTimeout(() => this.connectSignal(), 1800);
       }
     };
 
     ws.onerror = () => {
+      if (this.signalWs !== ws) return;
       try { ws.close(); } catch {}
     };
   }
 
-  closeSignal() {
+  closeSignal(rejectWaiters = true) {
     clearTimeout(this.reconnectSignalTimer);
     clearInterval(this.heartbeatTimer);
+    clearTimeout(this.heartbeatProbeTimer);
     if (this.signalWs) {
       const ws = this.signalWs;
       this.signalWs = null;
+      ws.onopen = null;
+      ws.onmessage = null;
       ws.onclose = null;
+      ws.onerror = null;
       try { ws.close(); } catch {}
     }
     this.signalConnected = false;
+    this.lastSignalActivityMs = 0;
+    this._flushHeartbeatAckWaiters(false);
+    if (rejectWaiters) {
+      this._rejectPendingConnect(new Error('信令通道已关闭'));
+      this._flushSignalReadyWaiters(new Error('信令通道已关闭'));
+    }
+  }
+
+  _rejectPendingConnect(err) {
+    if (!this.pendingConnect) return;
+    const p = this.pendingConnect;
+    this.pendingConnect = null;
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+
+  _flushSignalReadyWaiters(err = null) {
+    const list = this.signalReadyWaiters.splice(0);
+    for (const w of list) {
+      clearTimeout(w.timer);
+      if (err) w.reject(err);
+      else w.resolve();
+    }
+  }
+
+  _flushHeartbeatAckWaiters(ok) {
+    const list = this.heartbeatAckWaiters.splice(0);
+    for (const w of list) {
+      clearTimeout(w.timer);
+      w.resolve(ok);
+    }
+  }
+
+  _probeHeartbeatAck(timeoutMs = 2200) {
+    if (!this.signalConnected || !this.signalWs || this.signalWs.readyState !== WebSocket.OPEN) {
+      return Promise.resolve(false);
+    }
+    const sent = this._sendSignal({
+      type: 'HEARTBEAT',
+      deviceId: this.deviceId,
+      localAddrs: [],
+    });
+    if (!sent) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = this.heartbeatAckWaiters.indexOf(waiter);
+        if (idx >= 0) this.heartbeatAckWaiters.splice(idx, 1);
+        resolve(false);
+      }, timeoutMs);
+      this.heartbeatAckWaiters.push(waiter);
+    });
+  }
+
+  /**
+   * Called on visibilitychange / pageshow / online to instantly detect zombie sockets
+   * (especially after iOS Safari / Android backgrounding or desktop sleep).
+   */
+  probeOrReconnectSignal() {
+    if (!this.token) return;
+    if (!this.signalWs || this.signalWs.readyState !== WebSocket.OPEN || !this.signalConnected) {
+      this.connectSignal();
+      return;
+    }
+    clearTimeout(this.heartbeatProbeTimer);
+    this._probeHeartbeatAck(2200).then((alive) => {
+      if (!alive && this.token) {
+        this.connectSignal();
+      }
+    });
+  }
+
+  async ensureSignalReady(timeoutMs = 8000) {
+    if (!this.token) {
+      throw new Error('登录状态已失效，请重新登录');
+    }
+    const open = this.signalConnected &&
+      this.signalWs &&
+      this.signalWs.readyState === WebSocket.OPEN;
+    if (open) {
+      const ageMs = Date.now() - this.lastSignalActivityMs;
+      if (ageMs <= 14000) {
+        return;
+      }
+      // Socket may be zombie after background/sleep; verify with quick heartbeat probe
+      const alive = await this._probeHeartbeatAck(2200);
+      if (alive) {
+        return;
+      }
+    }
+
+    // Reconnect signaling cleanly and await REGISTER_ACK
+    this.connectSignal();
+    await new Promise((resolve, reject) => {
+      if (this.signalConnected && this.signalWs?.readyState === WebSocket.OPEN) {
+        resolve();
+        return;
+      }
+      const waiter = { resolve, reject, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = this.signalReadyWaiters.indexOf(waiter);
+        if (idx >= 0) this.signalReadyWaiters.splice(idx, 1);
+        reject(new Error('信令重连超时，请检查网络后重试'));
+      }, timeoutMs);
+      this.signalReadyWaiters.push(waiter);
+    });
   }
 
   _sendSignal(obj) {
     if (!this.signalWs || this.signalWs.readyState !== WebSocket.OPEN) return false;
-    this.signalWs.send(utf8Bytes(JSON.stringify(obj)));
-    return true;
+    try {
+      this.signalWs.send(utf8Bytes(JSON.stringify(obj)));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   _handleSignalMessage(msg) {
     if (!msg || !msg.type) return;
+    this.lastSignalActivityMs = Date.now();
     switch (msg.type) {
       case 'REGISTER_ACK':
         this.signalConnected = true;
+        this._flushSignalReadyWaiters(null);
         this.cb.onSignalStatus?.(true, msg.serverImpl || '');
         clearInterval(this.heartbeatTimer);
         this.heartbeatTimer = setInterval(() => {
+          if (Date.now() - this.lastSignalActivityMs > 25000) {
+            // Heartbeat ACK missed -> zombie socket, force reconnect
+            this.connectSignal();
+            return;
+          }
           this._sendSignal({
             type: 'HEARTBEAT',
             deviceId: this.deviceId,
             localAddrs: [],
           });
-        }, 12000);
+        }, 10000);
+        break;
+
+      case 'HEARTBEAT_ACK':
+        this._flushHeartbeatAckWaiters(true);
         break;
 
       case 'CONNECT_RESP':
@@ -431,9 +569,7 @@ export class RcWebClient {
 
       case 'ERROR':
         if (this.pendingConnect) {
-          const rej = this.pendingConnect.reject;
-          this.pendingConnect = null;
-          rej(new Error(msg.message || '连接被服务端拒绝'));
+          this._rejectPendingConnect(new Error(msg.message || '连接被服务端拒绝'));
         } else {
           this.cb.onToast?.(msg.message || '信令错误');
         }
@@ -441,16 +577,20 @@ export class RcWebClient {
     }
   }
 
-  connectToDevice(targetDeviceId, rawCode, sameOwner = false) {
+  async connectToDevice(targetDeviceId, rawCode, sameOwner = false) {
     const normTarget = normalizeDeviceId(targetDeviceId);
     if (normTarget.length !== 9) {
-      return Promise.reject(new Error('请输入 9 位设备识别码'));
-    }
-    if (!this.signalConnected) {
-      return Promise.reject(new Error('信令服务未连接，请稍后重试'));
+      throw new Error('请输入 9 位设备识别码');
     }
 
-    this.disconnectSession(false);
+    this._rejectPendingConnect(new Error('已发起新的连接'));
+    if (this.session) {
+      this.disconnectSession(true);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+
+    // Auto-verify or silently rebuild signaling WebSocket before sending CONNECT_REQ
+    await this.ensureSignalReady(8000);
 
     const sessionId = `web-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
     const kx = generateKeyExchangePair();
@@ -460,7 +600,7 @@ export class RcWebClient {
 
     this.pendingKx = { sessionId, secret: kx.secret, targetId: normTarget };
 
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingConnect && this.pendingConnect.sessionId === sessionId) {
           this.pendingConnect = null;
@@ -470,6 +610,7 @@ export class RcWebClient {
 
       this.pendingConnect = {
         sessionId,
+        timer,
         resolve: (val) => { clearTimeout(timer); resolve(val); },
         reject: (err) => { clearTimeout(timer); reject(err); },
       };
@@ -487,9 +628,7 @@ export class RcWebClient {
         sameOwner: Boolean(sameOwner),
       });
       if (!sent) {
-        clearTimeout(timer);
-        this.pendingConnect = null;
-        reject(new Error('信令通道未就绪'));
+        this._rejectPendingConnect(new Error('信令通道未就绪，请重试'));
       }
     });
   }
@@ -537,13 +676,22 @@ export class RcWebClient {
   }
 
   _openRelayWebSocket(sessionId, relayToken) {
+    clearTimeout(this.relayReadyTimer);
     const url = `${this.getWsBaseUrl()}/ws/relay?token=${encodeURIComponent(this.token)}`;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     this.relayWs = ws;
     let relayReady = false;
 
+    this.relayReadyTimer = setTimeout(() => {
+      if (this.relayWs === ws && !relayReady && this.session) {
+        this.cb.onToast?.('中继通道建立超时，请重试');
+        this.disconnectSession(true);
+      }
+    }, 10000);
+
     ws.onopen = () => {
+      if (this.relayWs !== ws) return;
       const bindPkt = {
         type: 'RELAY_BIND',
         sessionId,
@@ -556,6 +704,7 @@ export class RcWebClient {
     };
 
     ws.onmessage = (ev) => {
+      if (this.relayWs !== ws) return;
       const bytes = ev.data instanceof ArrayBuffer
         ? new Uint8Array(ev.data)
         : utf8Bytes(String(ev.data));
@@ -565,6 +714,7 @@ export class RcWebClient {
           const ready = JSON.parse(textDecoder.decode(bytes));
           if (ready.type === 'RELAY_READY') {
             relayReady = true;
+            clearTimeout(this.relayReadyTimer);
             this.cb.onSessionState?.('中继已连接');
             this._onRelayReady();
           }
@@ -585,13 +735,16 @@ export class RcWebClient {
     };
 
     ws.onclose = () => {
-      if (this.relayWs === ws && this.session) {
-        this.cb.onToast?.('中继通道已断开');
+      if (this.relayWs !== ws) return;
+      clearTimeout(this.relayReadyTimer);
+      if (this.session) {
+        this.cb.onToast?.(relayReady ? '中继通道已断开' : '中继通道建立失败，请重试');
         this.disconnectSession(false);
       }
     };
 
     ws.onerror = () => {
+      if (this.relayWs !== ws) return;
       try { ws.close(); } catch {}
     };
   }
@@ -1005,29 +1158,53 @@ export class RcWebClient {
   }
 
   disconnectSession(notifyRemote = true) {
+    clearTimeout(this.relayReadyTimer);
     clearInterval(this.pingTimer);
     clearInterval(this.fpsTimer);
     this.audioPlayer.stop();
-    if (notifyRemote && this.session) {
-      this.sendPeerMessage({ CloseSession: { reason: '用户主动断开' } });
-      this._sendSignal({
-        type: 'SESSION_END',
-        sessionId: this.session.sessionId,
-        reason: 'USER_DISCONNECT',
-      });
-    }
-    if (this.relayWs) {
-      const ws = this.relayWs;
-      this.relayWs = null;
-      ws.onclose = null;
-      try { ws.close(); } catch {}
-    }
-    const hadSession = this.session != null;
+
+    const ws = this.relayWs;
+    const activeSession = this.session;
+    const activeCipher = this.cipher;
+
+    this.relayWs = null;
     this.session = null;
     this.cipher = null;
     this.pulls.clear();
     this.pushes.clear();
-    if (hadSession) {
+
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+    }
+
+    if (notifyRemote && activeSession) {
+      if (ws && ws.readyState === WebSocket.OPEN && activeCipher) {
+        try {
+          const plain = encodePeerMessage({ CloseSession: { reason: '用户主动断开' } });
+          ws.send(activeCipher.encrypt(1, plain));
+        } catch {
+          // Ignore flush error
+        }
+      }
+      this._sendSignal({
+        type: 'SESSION_END',
+        sessionId: activeSession.sessionId,
+        reason: 'USER_DISCONNECT',
+      });
+      if (ws) {
+        // Give the WebSocket bridge ~80ms to flush CloseSession before closing TCP
+        setTimeout(() => {
+          try { ws.close(); } catch {}
+        }, 80);
+      }
+    } else if (ws) {
+      try { ws.close(); } catch {}
+    }
+
+    if (activeSession != null) {
       this.cb.onSessionClosed?.();
     }
   }

@@ -50,6 +50,7 @@ const ui = {
   remoteH: 720,
   lastMoveMs: 0,
   mouseWheelOpen: false,
+  connecting: false,
   lastUiTapMs: 0,
   feedbackTimer: null,
   toastTimer: null,
@@ -272,6 +273,11 @@ function buildDeviceRow(d, showManage) {
 }
 
 async function openQuickConnectPrompt(d) {
+  if (ui.connecting) {
+    showToast('正在发起连接，请稍候...');
+    return;
+  }
+  ui.connecting = true;
   // Try same-owner passwordless first; if rejected, prompt for code
   showToast(`正在连接 ${d.remark || d.deviceName || d.deviceId}...`);
   try {
@@ -279,17 +285,85 @@ async function openQuickConnectPrompt(d) {
   } catch (e) {
     const msg = String(e.message || '');
     if (msg.includes('验证码') || msg.includes('免密') || msg.includes('密码')) {
-      const code = window.prompt(`连接「${d.remark || d.deviceName || d.deviceId}」需要验证码（一次性或长期密码）：`);
-      if (code == null || !code.trim()) return;
-      try {
-        await startRemoteSession(d.deviceId, code.trim(), true);
-      } catch (e2) {
-        showToast(e2.message || '连接失败');
-      }
-    } else {
-      showToast(msg || '连接失败');
+      ui.connecting = false;
+      openCodeInputSheet(d);
+      return;
     }
+    showToast(msg || '连接失败');
+  } finally {
+    ui.connecting = false;
   }
+}
+
+function openCodeInputSheet(d) {
+  const name = (d.remark || d.deviceName || formatDeviceId(d.deviceId)).trim();
+  openSheet('connect_code', (sheet) => {
+    sheet.innerHTML = `
+      <div class="sheet-grabber"></div>
+      <div class="sheet-nav">
+        <button id="ccCancel" class="sheet-nav-btn" type="button">取消</button>
+        <h4>连接 ${escapeHtml(name)}</h4>
+        <button id="ccGo" class="sheet-nav-btn primary" type="button">连接</button>
+      </div>
+      <div class="sheet-body">
+        <div class="sheet-sec">请输入该设备的一次性验证码或长期密码</div>
+        <div class="sheet-group-card">
+          <div class="sheet-form-row">
+            <span>验证码</span>
+            <input id="ccInput" type="password" placeholder="请输入验证码" autocomplete="off">
+          </div>
+        </div>
+        <div id="ccErr" class="err-text"></div>
+      </div>
+    `;
+    const inp = sheet.querySelector('#ccInput');
+    const goBtn = sheet.querySelector('#ccGo');
+    const errEl = sheet.querySelector('#ccErr');
+    sheet.querySelector('#ccCancel').onclick = () => closeSheet();
+    const submit = async () => {
+      const code = inp.value.trim();
+      if (!code || ui.connecting) return;
+      ui.connecting = true;
+      goBtn.disabled = true;
+      goBtn.textContent = '连接中...';
+      errEl.textContent = '';
+      try {
+        await startRemoteSession(d.deviceId, code, true);
+        closeSheet();
+      } catch (e) {
+        errEl.textContent = e.message || '连接失败';
+      } finally {
+        ui.connecting = false;
+        goBtn.disabled = false;
+        goBtn.textContent = '连接';
+      }
+    };
+    goBtn.onclick = submit;
+    inp.onkeydown = (ev) => { if (ev.key === 'Enter') submit(); };
+    setTimeout(() => inp.focus(), 60);
+  });
+}
+
+function openDisconnectConfirmSheet() {
+  openSheet('disconnect_confirm', (sheet) => {
+    sheet.innerHTML = `
+      <div class="sheet-grabber"></div>
+      <div class="sheet-nav">
+        <button id="dcCancel" class="sheet-nav-btn" type="button">取消</button>
+        <h4>断开远程控制</h4>
+        <span style="width:44px"></span>
+      </div>
+      <div class="sheet-body">
+        <p style="margin:4px 0 16px;font-size:13.5px;color:rgba(235,235,245,0.78);text-align:center">确定结束当前远程控制会话并返回主界面？</p>
+        <button id="dcOk" class="btn-primary" style="background:var(--danger)" type="button">确定断开</button>
+      </div>
+    `;
+    sheet.querySelector('#dcCancel').onclick = () => closeSheet();
+    sheet.querySelector('#dcOk').onclick = () => {
+      closeSheet();
+      client.disconnectSession(true);
+    };
+  });
 }
 
 async function startRemoteSession(targetId, code, sameOwner = false) {
@@ -1759,9 +1833,11 @@ function bootstrap() {
   });
 
   $('btnConnectNow').onclick = async () => {
+    if (ui.connecting) return;
     const id = normalizeDeviceId($('connectPeerId').value);
     const code = $('connectCode').value.trim();
     $('connectErr').textContent = '';
+    ui.connecting = true;
     $('btnConnectNow').disabled = true;
     $('btnConnectNow').textContent = '连接中...';
     try {
@@ -1769,6 +1845,7 @@ function bootstrap() {
     } catch (e) {
       $('connectErr').textContent = e.message || '连接失败';
     } finally {
+      ui.connecting = false;
       $('btnConnectNow').disabled = false;
       $('btnConnectNow').textContent = '立即发起远程控制';
     }
@@ -1815,10 +1892,26 @@ function bootstrap() {
   $('btnHudCollapse').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = false; syncDockUi(); };
   $('btnHudRestore').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = true; syncDockUi(); };
   $('btnHudDisconnect').onclick = () => {
-    if (window.confirm('确定断开当前远程控制会话？')) {
-      client.disconnectSession(true);
-    }
+    ui.lastUiTapMs = Date.now();
+    openDisconnectConfirmSheet();
   };
+
+  // Wakeup / network recovery probe for iOS Safari, Android Chrome & desktop sleep
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && client.token) {
+      client.probeOrReconnectSignal();
+    }
+  });
+  window.addEventListener('pageshow', (ev) => {
+    if (ev.persisted && client.token) {
+      client.probeOrReconnectSignal();
+    }
+  });
+  window.addEventListener('online', () => {
+    if (client.token) {
+      client.probeOrReconnectSignal();
+    }
+  });
 
   $('dockMode').onclick = () => {
     ui.touchMode = ui.touchMode === 'trackpad' ? 'direct' : 'trackpad';

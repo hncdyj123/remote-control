@@ -1,38 +1,50 @@
+param(
+    [ValidateSet("all", "rust", "java")]
+    [string]$ServerType = "all"
+)
+
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
-Write-Host "==> [1/4] Cross-compiling Rust Signaling & Relay Server for Linux (x86_64-unknown-linux-musl)..." -ForegroundColor Cyan
+$BuildRust = ($ServerType -eq "all" -or $ServerType -eq "rust")
+$BuildJava = ($ServerType -eq "all" -or $ServerType -eq "java")
 
-Push-Location "$RootDir\server-rust"
-try {
-    cargo build --release --target x86_64-unknown-linux-musl
-    if ($LASTEXITCODE -ne 0) { throw "Rust Linux build failed" }
-} finally {
-    Pop-Location
+if ($BuildRust) {
+    Write-Host "==> [1/4] Cross-compiling Rust Signaling & Relay Server for Linux (x86_64-unknown-linux-musl)..." -ForegroundColor Cyan
+    Push-Location "$RootDir\server-rust"
+    try {
+        cargo build --release --target x86_64-unknown-linux-musl
+        if ($LASTEXITCODE -ne 0) { throw "Rust Linux build failed" }
+    } finally {
+        Pop-Location
+    }
 }
 
-Write-Host "==> [2/4] Building & Verifying Java Signaling & Relay Server (JDK 21 + Maven + PMD)..." -ForegroundColor Cyan
-Push-Location "$RootDir\server-java"
-try {
-    mvn -B package verify
-    if ($LASTEXITCODE -ne 0) { throw "Java server build/PMD failed" }
-} finally {
-    Pop-Location
+if ($BuildJava) {
+    Write-Host "==> [2/4] Building & Verifying Java Signaling & Relay Server (JDK 21 + Maven + PMD)..." -ForegroundColor Cyan
+    Push-Location "$RootDir\server-java"
+    try {
+        mvn -B package verify
+        if ($LASTEXITCODE -ne 0) { throw "Java server build/PMD failed" }
+    } finally {
+        Pop-Location
+    }
 }
 
-Write-Host "==> [3/4] Assembling Linux deployment directories under dist/linux/..." -ForegroundColor Cyan
+Write-Host "==> [3/4] Assembling Linux deployment directories under dist/linux/ (ServerType=$ServerType)..." -ForegroundColor Cyan
 $DistLinux = "$RootDir\dist\linux"
 $RustPkgDir = "$DistLinux\rc-server-rust-linux-amd64"
 $JavaPkgDir = "$DistLinux\rc-server-java-linux"
+New-Item -ItemType Directory -Force -Path $DistLinux | Out-Null
 
-if (Test-Path $DistLinux) { Remove-Item -Recurse -Force $DistLinux }
+# Write LF-encoded Linux scripts
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+if ($BuildRust) {
+if (Test-Path $RustPkgDir) { Remove-Item -Recurse -Force $RustPkgDir }
 New-Item -ItemType Directory -Force -Path $RustPkgDir | Out-Null
-New-Item -ItemType Directory -Force -Path $JavaPkgDir | Out-Null
 
 # Copy Rust static Linux binary
 Copy-Item "$RootDir\server-rust\target\x86_64-unknown-linux-musl\release\rc-server-rust" "$RustPkgDir\rc-server-rust" -Force
-
-# Write LF-encoded Linux scripts for Rust Server
-$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $RustStartSh = (@'
 #!/usr/bin/env bash
@@ -151,6 +163,11 @@ WantedBy=multi-user.target
 [System.IO.File]::WriteAllText("$RustPkgDir\start.sh", $RustStartSh, $Utf8NoBom)
 [System.IO.File]::WriteAllText("$RustPkgDir\stop.sh", $RustStopSh, $Utf8NoBom)
 [System.IO.File]::WriteAllText("$RustPkgDir\rc-server-rust.service", $RustService, $Utf8NoBom)
+}
+
+if ($BuildJava) {
+if (Test-Path $JavaPkgDir) { Remove-Item -Recurse -Force $JavaPkgDir }
+New-Item -ItemType Directory -Force -Path $JavaPkgDir | Out-Null
 
 # Copy Java executable Spring Boot JAR
 Copy-Item "$RootDir\server-java\rc-web\target\rc-web-1.0.0.jar" "$JavaPkgDir\rc-web-1.0.0.jar" -Force
@@ -271,12 +288,17 @@ WantedBy=multi-user.target
 [System.IO.File]::WriteAllText("$JavaPkgDir\start.sh", $JavaStartSh, $Utf8NoBom)
 [System.IO.File]::WriteAllText("$JavaPkgDir\stop.sh", $JavaStopSh, $Utf8NoBom)
 [System.IO.File]::WriteAllText("$JavaPkgDir\rc-server-java.service", $JavaService, $Utf8NoBom)
+}
 
 Write-Host "==> [4/4] Creating .tar.gz Linux archives..." -ForegroundColor Cyan
 Push-Location $DistLinux
 try {
-    tar -czf "rc-server-rust-linux-amd64.tar.gz" "rc-server-rust-linux-amd64"
-    tar -czf "rc-server-java-linux.tar.gz" "rc-server-java-linux"
+    if ($BuildRust) {
+        tar -czf "rc-server-rust-linux-amd64.tar.gz" "rc-server-rust-linux-amd64"
+    }
+    if ($BuildJava) {
+        tar -czf "rc-server-java-linux.tar.gz" "rc-server-java-linux"
+    }
 } finally {
     Pop-Location
 }

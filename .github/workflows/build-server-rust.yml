@@ -1,0 +1,53 @@
+name: Build Linux Rust Server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-server-rust:
+    name: Build Linux Rust Server (musl static)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools for static Linux Rust build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Set up Rust toolchain & musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build Rust static Linux server (x86_64-unknown-linux-musl)
+        working-directory: server-rust
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo test
+          cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Package Rust Linux server tarball
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux/rc-server-rust-linux-amd64
+          cp server-rust/target/x86_64-unknown-linux-musl/release/rc-server-rust release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/start.sh release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/stop.sh release-linux/rc-server-rust-linux-amd64/
+          cp dist/linux/rc-server-rust-linux-amd64/rc-server-rust.service release-linux/rc-server-rust-linux-amd64/
+          chmod +x release-linux/rc-server-rust-linux-amd64/rc-server-rust \
+                   release-linux/rc-server-rust-linux-amd64/start.sh \
+                   release-linux/rc-server-rust-linux-amd64/stop.sh
+          cd release-linux
+          tar -czf rc-server-rust-linux-amd64.tar.gz rc-server-rust-linux-amd64
+          ls -lh rc-server-rust-linux-amd64.tar.gz
+
+      - name: Upload Rust Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteControl-Server-Rust-Linux
+          path: release-linux/rc-server-rust-linux-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 14

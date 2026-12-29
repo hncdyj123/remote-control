@@ -1,0 +1,46 @@
+name: Build Linux Java Server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-server-java:
+    name: Build Linux Java Server (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build and verify Java Linux server (Spring Boot + Netty + PMD)
+        working-directory: server-java
+        run: |
+          mvn -B package verify
+
+      - name: Package Java Linux server tarball
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux/rc-server-java-linux
+          cp server-java/rc-web/target/rc-web-1.0.0.jar release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/start.sh release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/stop.sh release-linux/rc-server-java-linux/
+          cp dist/linux/rc-server-java-linux/rc-server-java.service release-linux/rc-server-java-linux/
+          chmod +x release-linux/rc-server-java-linux/start.sh \
+                   release-linux/rc-server-java-linux/stop.sh
+          cd release-linux
+          tar -czf rc-server-java-linux.tar.gz rc-server-java-linux
+          ls -lh rc-server-java-linux.tar.gz
+
+      - name: Upload Java Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteControl-Server-Java-Linux
+          path: release-linux/rc-server-java-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 14

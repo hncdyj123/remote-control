@@ -1346,7 +1346,7 @@ async fn run_engine_loop(
             device_name,
             os_name: host.os_name(),
             local_addrs: lan_addrs,
-            version: "1.0.5".to_string(),
+            version: "1.0.6".to_string(),
             auth_token: auth_token.clone(),
         });
 

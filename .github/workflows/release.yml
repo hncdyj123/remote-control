@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: "Release version (e.g. 1.0.5)"
+        description: "Release version (e.g. 1.0.6)"
         required: false
-        default: "1.0.5"
+        default: "1.0.6"
 
 env:
-  APP_VERSION: "1.0.5"
+  APP_VERSION: "1.0.6"
 
 permissions:
   contents: write
@@ -91,8 +91,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  build-linux-servers:
-    name: Build Linux Servers (Rust Musl Static & Java 21)
+  build-server-rust:
+    name: Build Linux Rust Server (musl static)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -108,13 +108,6 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
-      - name: Set up Java 21 (Maven)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
-
       - name: Build Rust static Linux server (x86_64-unknown-linux-musl)
         working-directory: server-rust
         env:
@@ -122,17 +115,10 @@ jobs:
         run: |
           cargo build --release --target x86_64-unknown-linux-musl
 
-      - name: Build and verify Java Linux server (Spring Boot + Netty + PMD)
-        working-directory: server-java
-        run: |
-          mvn -B package verify
-
-      - name: Package Linux server tarballs
+      - name: Package Rust Linux server tarball
         run: |
           set -euo pipefail
           mkdir -p release-linux/rc-server-rust-linux-amd64
-          mkdir -p release-linux/rc-server-java-linux
-
           cp server-rust/target/x86_64-unknown-linux-musl/release/rc-server-rust release-linux/rc-server-rust-linux-amd64/
           cp dist/linux/rc-server-rust-linux-amd64/start.sh release-linux/rc-server-rust-linux-amd64/
           cp dist/linux/rc-server-rust-linux-amd64/stop.sh release-linux/rc-server-rust-linux-amd64/
@@ -140,26 +126,56 @@ jobs:
           chmod +x release-linux/rc-server-rust-linux-amd64/rc-server-rust \
                    release-linux/rc-server-rust-linux-amd64/start.sh \
                    release-linux/rc-server-rust-linux-amd64/stop.sh
+          cd release-linux
+          tar -czf rc-server-rust-linux-amd64.tar.gz rc-server-rust-linux-amd64
+          ls -lh rc-server-rust-linux-amd64.tar.gz
 
+      - name: Upload Rust Linux server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-server-rust
+          path: release-linux/rc-server-rust-linux-amd64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-server-java:
+    name: Build Linux Java Server (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Maven)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build and verify Java Linux server (Spring Boot + Netty + PMD)
+        working-directory: server-java
+        run: |
+          mvn -B package verify
+
+      - name: Package Java Linux server tarball
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux/rc-server-java-linux
           cp server-java/rc-web/target/rc-web-1.0.0.jar release-linux/rc-server-java-linux/
           cp dist/linux/rc-server-java-linux/start.sh release-linux/rc-server-java-linux/
           cp dist/linux/rc-server-java-linux/stop.sh release-linux/rc-server-java-linux/
           cp dist/linux/rc-server-java-linux/rc-server-java.service release-linux/rc-server-java-linux/
           chmod +x release-linux/rc-server-java-linux/start.sh \
                    release-linux/rc-server-java-linux/stop.sh
-
           cd release-linux
-          tar -czf rc-server-rust-linux-amd64.tar.gz rc-server-rust-linux-amd64
           tar -czf rc-server-java-linux.tar.gz rc-server-java-linux
-          ls -lh *.tar.gz
+          ls -lh rc-server-java-linux.tar.gz
 
-      - name: Upload Linux server artifacts
+      - name: Upload Java Linux server artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-linux-servers
-          path: |
-            release-linux/rc-server-rust-linux-amd64.tar.gz
-            release-linux/rc-server-java-linux.tar.gz
+          name: release-server-java
+          path: release-linux/rc-server-java-linux.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -389,7 +405,8 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       - build-windows
-      - build-linux-servers
+      - build-server-rust
+      - build-server-java
       - build-android
       - build-ios
     steps:
@@ -428,29 +445,35 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body: |
-            > **全平台自动构建发布（v1.0.5） / All-Platform Automated Release (v1.0.5)**
+            > **全平台自动构建发布（v1.0.6） / All-Platform Automated Release (v1.0.6)**
             > 包含 Windows 桌面端、Android APK、iOS 无签名 IPA、Linux Rust 服务端与 Linux Java 服务端（内置网页版 PWA 客户端，所有端协议 100% 互通）。
             > Includes Windows Desktop, Android APK, iOS Unsigned IPA, Linux Rust Server, and Linux Java 21 Server (with built-in Web PWA Client; 100% protocol-compatible).
 
             ---
 
-            ## v1.0.5 功能优化与修复说明（中文）
+            ## v1.0.6 功能优化与修复说明（中文）
 
-            ### 1. 全新内置网页版客户端（PWA / WebSocket，彻底摆脱 iOS 7 天签名过期）
-            - **单端口免配置开箱即用**：Rust 与 Java 双服务端在现有 `21115` 端口直接内嵌网页版主控端（`/web`）及 WebSocket 桥接通道（`/ws/signal`、`/ws/relay`），无需新增防火墙端口；Windows 被控端零改动即 100% 互通。
-            - **iPhone 添加到主屏幕永不掉签**：在 iOS Safari 打开 `http://<server-ip>:21115/web`（或 HTTPS 域名）→ 分享 →「添加到主屏幕」，即可全屏免签永久使用。
-            - **纯 JS 端到端加密（HTTP / HTTPS 双兼容）**：内置零依赖 RFC 7748 X25519 + RFC 8439 ChaCha20-Poly1305 + SHA-256，规避浏览器在纯 HTTP 下禁用 `crypto.subtle` 的限制，画面与键鼠全程端到端加密。
-            - **功能与移动端 App 全面齐平**：支持账号登录与设备管理、Tile-JPEG 硬件加速画布渲染、触控板/直触/双指缩放、右侧飞梭滚轮、方案 A 分组毛玻璃自定义快捷键与多步宏、系统键盘直输、多屏切换、画质/帧率调节、剪贴板推送（含 HTTP 粘贴兜底弹窗）、双向文件传输与 IMA-ADPCM 远程音频回传。
+            ### 1. 网页版客户端稳定性、全屏与 iOS Safari 防误触全面升级
+            - **彻底修复断开后二次连接卡「连接中...」（iOS / Android / PC 全端生效）**：新增 `HEARTBEAT_ACK` 活跃追踪、前台唤醒探活（`visibilitychange` / `pageshow` / `online`）与建连前 `ensureSignalReady()` 自动重建信令通道，彻底消除切后台/锁屏后的僵尸 WebSocket；同步修复 `pendingConnect` 泄漏、防连点锁、优雅断连 80ms 尾帧冲刷与中继握手 10 秒超时兜底。
+            - **全屏模式与防误触加固**：新增顶栏「⛶ 全屏」按钮（Android / PC 原生全屏；iPhone 桌面 PWA 纯净全屏；Safari 标签页提供 3 步添加主屏幕真全屏引导），补齐 180×180 PNG 桌面图标；全面拦截 Safari 下拉刷新、橡皮筋回弹、双指缩放壳体、长按复制菜单及底部 16px Home Indicator 误点，并将断开确认/验证码输入升级为 iOS 18 底部弹窗。
+            - **根路径 `/` 默认进入网页端**：Rust 与 Java 双服务端将 `/` 与 `/web` 统一指向网页版远控客户端，`/admin` 专供管理员后台（登录页底部带管理员后台快捷入口）。
+
+            ### 2. Linux 服务端运维脚本加固 & Rust/Java 独立并行打包
+            - **加固 `start.sh` / `stop.sh`**：停服时自动处理 `systemd` 服务并按 PID + 进程名双重清理、等待端口释放并超时强杀；启服前自动清场并校验新进程存活，失败直接打印最近 30 行日志。
+            - **Rust 与 Java 服务端独立打包**：GitHub Actions 发版拆分为 `build-server-rust` 与 `build-server-java` 两个独立并行任务，并新增独立手动工作流 `Build Linux Rust Server` 与 `Build Linux Java Server`（本地 `build-linux-servers.ps1` 同步支持 `-ServerType rust|java|all`）。
 
             ---
 
-            ## What's New in v1.0.5 (English)
+            ## What's New in v1.0.6 (English)
 
-            ### 1. Built-In Web PWA Client over WebSocket (Permanent iOS Access Without 7-Day Re-Signing)
-            - **Zero Extra Ports & Dual-Server Support**: Both Rust and Java servers now embed the Web Controller (`/web`) and authenticated WebSocket-to-TCP bridges (`/ws/signal`, `/ws/relay`) directly on the existing `21115` HTTP port—100% compatible with existing Windows controlled hosts with zero host changes.
-            - **Permanent Full-Screen iOS PWA**: Open `http://<server-ip>:21115/web` (or your HTTPS reverse proxy URL) in iOS Safari → Share → **Add to Home Screen** for a permanent, signature-free full-screen experience.
-            - **Pure-JS E2EE (Works on Both HTTP & HTTPS)**: Bundles zero-dependency RFC 7748 X25519 + RFC 8439 ChaCha20-Poly1305 + SHA-256 (verified byte-for-byte against `rc-core`), avoiding `crypto.subtle` restrictions on plain HTTP origins.
-            - **Full Mobile Feature Parity**: Login & device management, hardware-accelerated Tile-JPEG `<canvas>` rendering, trackpad/direct touch/pinch zoom, draggable rotary scroll wheel, Scheme A frosted-glass custom shortcuts & macros, native system keyboard input, multi-monitor switch, quality/FPS selector, clipboard sync (with HTTP paste modal fallback), bidirectional file transfer, and IMA-ADPCM Web Audio playback.
+            ### 1. Web PWA Reconnect Reliability, Fullscreen & iOS Safari Anti-Mistouch
+            - **Fixed Stuck "Connecting..." on Second Reconnect (iOS / Android / Desktop)**: Added `HEARTBEAT_ACK` liveness tracking, foreground wakeup probing (`visibilitychange` / `pageshow` / `online`), and an automatic `ensureSignalReady()` gate before `CONNECT_REQ` to eliminate zombie WebSockets after sleep/backgrounding. Also fixed orphaned `pendingConnect` promises, added button re-entrancy locks, 80ms graceful `CloseSession` flush, and a 10s `RELAY_READY` handshake timeout.
+            - **Fullscreen & Safari Anti-Mistouch**: Added a top-bar `Fullscreen` button (native Fullscreen API on Android/Desktop, pure canvas mode on iOS Home-Screen PWA, and a 3-step Add-to-Home-Screen guide in Safari tabs) plus a real 180×180 PNG `apple-touch-icon.png`. Blocked Safari pull-to-refresh, rubber-band bounce, `gesturestart` page zoom, long-press callouts, and bottom edge mis-taps, and replaced `window.confirm`/`prompt` with iOS 18 bottom sheets.
+            - **Root `/` Defaults to Web Client**: Both Rust and Java servers now serve the Web PWA Client at `/` and `/web`, keeping `/admin` dedicated to the Admin Console.
+
+            ### 2. Hardened Linux Server Scripts & Split Rust/Java Packaging
+            - **Hardened `start.sh` / `stop.sh`**: `stop.sh` stops active systemd units, kills all PID + process-name matches, waits for port release with `SIGKILL` fallback; `start.sh` always stops stale instances first, verifies the new PID stays alive, and prints error logs on startup failure.
+            - **Separate Rust & Java Server Builds**: Split `release.yml` into parallel `build-server-rust` and `build-server-java` jobs, added standalone `Build Linux Rust Server` and `Build Linux Java Server` workflows, and added `-ServerType all|rust|java` to `scripts/build-linux-servers.ps1`.
 
             ---
 
@@ -462,18 +485,18 @@ jobs:
               - `RemoteControl-1.0.5-x64.msi`：Windows Installer 标准安装包（简体中文向导）
               - `rc-client-1.0.5-x64-portable.exe`：免安装单文件便携版
             - **Android 主控端（手机控电脑，永久有效）**
-              - `RemoteControl-1.0.5-android-arm64-v8a.apk`：64 位安装包（绝大多数现代手机选此包）
-              - `RemoteControl-1.0.5-android-armeabi-v7a.apk`：旧款 32 位设备安装包
+              - `RemoteControl-1.0.6-android-arm64-v8a.apk`：64 位安装包（绝大多数现代手机选此包）
+              - `RemoteControl-1.0.6-android-armeabi-v7a.apk`：旧款 32 位设备安装包
             - **iOS 主控端（手机控电脑，无需 $99 开发者账号）**
-              - `RemoteControl-1.0.5-ios-unsigned.ipa`：arm64 无签名包（配合免费 Apple ID 自签安装）
+              - `RemoteControl-1.0.6-ios-unsigned.ipa`：arm64 无签名包（配合免费 Apple ID 自签安装）
             - **Linux 信令与中继服务端（二选一，协议完全互通，建议随本次版本一并更新）**
               - `rc-server-rust-linux-amd64.tar.gz`：Rust 静态编译零依赖版（推荐轻量 VPS）
               - `rc-server-java-linux.tar.gz`：Java 21 Spring Boot + Netty 版
             - **校验文件**：`SHA256SUMS.txt`
 
             ### 2. Android 安装方法
-            1. 下载 `RemoteControl-1.0.5-android-arm64-v8a.apk`（若旧设备提示不兼容，改用 `armeabi-v7a`）。
-            2. 在手机上直接点击 `.apk` 安装，按系统提示允许**“安装未知来源应用”**（或通过电脑执行 `adb install -r RemoteControl-1.0.5-android-arm64-v8a.apk`）。
+            1. 下载 `RemoteControl-1.0.6-android-arm64-v8a.apk`（若旧设备提示不兼容，改用 `armeabi-v7a`）。
+            2. 在手机上直接点击 `.apk` 安装，按系统提示允许**“安装未知来源应用”**（或通过电脑执行 `adb install -r RemoteControl-1.0.6-android-arm64-v8a.apk`）。
             3. 打开应用，输入服务器地址、认证端口（默认 `21115`）及账号密码登录即可使用，**永久有效无需续签**。
 
             ### 3. iOS 安装方法（支持 iOS 17 / 18 / 26 / 27+ 高版本）
@@ -481,9 +504,9 @@ jobs:
             - **方案 A：Windows / macOS + Sideloadly（推荐，最稳妥）**
               1. 安装 [Sideloadly](https://sideloadly.io/)；Windows 需安装 **Apple 官网独立版 iTunes 与 iCloud**（勿装微软商店版）并登录一次 iCloud。
               2. USB 连接 iPhone 并点击“信任此电脑”。在 Sideloadly 展开 `Advanced Options`，将 `Anisette Option` 设为 **Local Anisette**（防止远程验证超时）。
-              3. 拖入 `RemoteControl-1.0.5-ios-unsigned.ipa`，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 自动续签），点击 **Start** 完成安装。
+              3. 拖入 `RemoteControl-1.0.6-ios-unsigned.ipa`，填入免费 Apple ID，勾选 `Automatically refresh`（同 Wi-Fi 自动续签），点击 **Start** 完成安装。
             - **方案 B：SideStore（脱离电脑手机端无线续签）**
-              - 首次用电脑装好 [SideStore](https://sidestore.io/) 后，把 `RemoteControl-1.0.5-ios-unsigned.ipa` 导入 SideStore，开启 `LocalDevVPN` 即可直接在手机端续签。（若 `iLoader` 报 `tls handshake eof`，请开启代理 TUN 模式切换 Anisette v3 服务器或改用方案 A。）
+              - 首次用电脑装好 [SideStore](https://sidestore.io/) 后，把 `RemoteControl-1.0.6-ios-unsigned.ipa` 导入 SideStore，开启 `LocalDevVPN` 即可直接在手机端续签。（若 `iLoader` 报 `tls handshake eof`，请开启代理 TUN 模式切换 Anisette v3 服务器或改用方案 A。）
             - **方案 C：TrollStore（仅旧版 iOS 14.0–16.6.1 / 部分 17.0）**
               - 直接将 `.ipa` 导入巨魔永久免签安装，无需 Apple ID。
             - **首次启动必做（高版本 iOS）**：
@@ -503,22 +526,22 @@ jobs:
 
             ### 1. Release Assets
             - **Windows Desktop Client (Controller + Controlled 2-in-1)**
-              - `RemoteControl-Setup-1.0.5-x64.exe`: GUI installer (**Recommended**, auto-registers lock-screen/UAC helper service)
-              - `RemoteControl-1.0.5-x64.msi`: Standard Windows Installer package
-              - `rc-client-1.0.5-x64-portable.exe`: Standalone portable executable
+              - `RemoteControl-Setup-1.0.6-x64.exe`: GUI installer (**Recommended**, auto-registers lock-screen/UAC helper service)
+              - `RemoteControl-1.0.6-x64.msi`: Standard Windows Installer package
+              - `rc-client-1.0.6-x64-portable.exe`: Standalone portable executable
             - **Android Controller (Mobile-to-PC, permanent)**
-              - `RemoteControl-1.0.5-android-arm64-v8a.apk`: 64-bit APK (for almost all modern Android devices)
-              - `RemoteControl-1.0.5-android-armeabi-v7a.apk`: 32-bit APK (for legacy devices)
+              - `RemoteControl-1.0.6-android-arm64-v8a.apk`: 64-bit APK (for almost all modern Android devices)
+              - `RemoteControl-1.0.6-android-armeabi-v7a.apk`: 32-bit APK (for legacy devices)
             - **iOS Controller (Mobile-to-PC, no $99 Apple Developer account required)**
-              - `RemoteControl-1.0.5-ios-unsigned.ipa`: arm64 unsigned IPA for free Apple ID sideloading
+              - `RemoteControl-1.0.6-ios-unsigned.ipa`: arm64 unsigned IPA for free Apple ID sideloading
             - **Linux Signaling & Relay Servers (choose either; 100% protocol-compatible; recommended to update alongside clients)**
               - `rc-server-rust-linux-amd64.tar.gz`: Zero-dependency static musl binary (ideal for lightweight VPS)
               - `rc-server-java-linux.tar.gz`: Java 21 Spring Boot + Netty server package
             - **Checksums**: `SHA256SUMS.txt`
 
             ### 2. Android Installation
-            1. Download `RemoteControl-1.0.5-android-arm64-v8a.apk` (use `armeabi-v7a` only if your device is 32-bit).
-            2. Tap the `.apk` on your phone and allow **Install unknown apps** when prompted (or install via `adb install -r RemoteControl-1.0.5-android-arm64-v8a.apk`).
+            1. Download `RemoteControl-1.0.6-android-arm64-v8a.apk` (use `armeabi-v7a` only if your device is 32-bit).
+            2. Tap the `.apk` on your phone and allow **Install unknown apps** when prompted (or install via `adb install -r RemoteControl-1.0.6-android-arm64-v8a.apk`).
             3. Launch the app and sign in with your server host, auth port (default `21115`), and credentials. No periodic re-signing is required.
 
             ### 3. iOS Installation (iOS 17 / 18 / 26 / 27+ Supported)
@@ -526,9 +549,9 @@ jobs:
             - **Option A: Sideloadly on Windows / macOS (Recommended)**
               1. Install [Sideloadly](https://sideloadly.io/). On Windows, install the **standalone (non-Microsoft Store) iTunes & iCloud** from Apple and sign in to iCloud once.
               2. Connect your iPhone via USB and tap **Trust This Computer**. In Sideloadly, open `Advanced Options` and set `Anisette Option` to **Local Anisette** to avoid remote server timeouts.
-              3. Drag `RemoteControl-1.0.5-ios-unsigned.ipa` into Sideloadly, enter a free Apple ID, check `Automatically refresh` (Wi-Fi auto-renew), and click **Start**.
+              3. Drag `RemoteControl-1.0.6-ios-unsigned.ipa` into Sideloadly, enter a free Apple ID, check `Automatically refresh` (Wi-Fi auto-renew), and click **Start**.
             - **Option B: SideStore (PC-free wireless refresh)**
-              - After initial setup of [SideStore](https://sidestore.io/) via PC, import `RemoteControl-1.0.5-ios-unsigned.ipa` on your iPhone and enable `LocalDevVPN` to refresh directly on-device. (If `iLoader` fails with `tls handshake eof`, enable TUN mode on your proxy and switch Anisette v3 servers, or use Option A.)
+              - After initial setup of [SideStore](https://sidestore.io/) via PC, import `RemoteControl-1.0.6-ios-unsigned.ipa` on your iPhone and enable `LocalDevVPN` to refresh directly on-device. (If `iLoader` fails with `tls handshake eof`, enable TUN mode on your proxy and switch Anisette v3 servers, or use Option A.)
             - **Option C: TrollStore (Legacy iOS 14.0–16.6.1 / select 17.0)**
               - Import the unsigned `.ipa` directly into TrollStore for permanent installation without an Apple ID.
             - **First-Launch Steps (Modern iOS)**:

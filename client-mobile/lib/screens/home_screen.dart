@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -176,37 +178,158 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
-      body: pages[_tabIndex],
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tabIndex,
-        onDestinationSelected: (idx) {
-          setState(() => _tabIndex = idx);
-          if (idx == 1) {
-            widget.controller.refreshDevices();
-          }
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.cast_connected_outlined),
-            selectedIcon: Icon(Icons.cast_connected),
-            label: '远程协助',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.devices_outlined),
-            selectedIcon: Icon(Icons.devices),
-            label: '设备列表',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.history_outlined),
-            selectedIcon: Icon(Icons.history),
-            label: '控制记录',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.tune_outlined),
-            selectedIcon: Icon(Icons.tune),
-            label: '设置',
+      extendBody: true,
+      body: Stack(
+        children: [
+          Positioned.fill(child: pages[_tabIndex]),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: _buildFloatingIosTabBar(context),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildFloatingIosTabBar(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    const items = [
+      (Icons.cast_connected_outlined, Icons.cast_connected, '远程协助'),
+      (Icons.devices_outlined, Icons.devices, '设备列表'),
+      (Icons.history_outlined, Icons.history, '控制记录'),
+      (Icons.tune_outlined, Icons.tune, '设置'),
+    ];
+
+    final bgColor = isDark
+        ? const Color(0xC7202128)
+        : const Color(0xCCFFFFFF);
+    final borderColor = isDark
+        ? Colors.white.withValues(alpha: 0.16)
+        : Colors.white.withValues(alpha: 0.90);
+    final sliderBg = isDark
+        ? RcColors.accent.withValues(alpha: 0.24)
+        : RcColors.accent.withValues(alpha: 0.13);
+    final sliderBorder = isDark
+        ? const Color(0x4DFF6B86)
+        : RcColors.accent.withValues(alpha: 0.22);
+    final activeColor = isDark ? const Color(0xFFFF6B86) : RcColors.accent;
+    final inactiveColor = isDark
+        ? RcColors.darkTextSecondary
+        : RcColors.lightTextSecondary;
+
+    final alignX = -1.0 + (2.0 * _tabIndex / (items.length - 1));
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 380),
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                boxShadow: [
+                  BoxShadow(
+                    color: isDark
+                        ? Colors.black.withValues(alpha: 0.50)
+                        : const Color(0x240F172A),
+                    blurRadius: 30,
+                    offset: const Offset(0, 10),
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                  child: Container(
+                    height: 62,
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: bgColor,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: borderColor, width: 0.8),
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final slotW = constraints.maxWidth / items.length;
+                        return Stack(
+                          children: [
+                            AnimatedAlign(
+                              alignment: Alignment(alignX, 0),
+                              duration: const Duration(milliseconds: 260),
+                              curve: Curves.easeOutCubic,
+                              child: Container(
+                                width: slotW,
+                                height: double.infinity,
+                                decoration: BoxDecoration(
+                                  color: sliderBg,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: sliderBorder,
+                                    width: 0.6,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Row(
+                              children: List.generate(items.length, (i) {
+                                final active = i == _tabIndex;
+                                final (ico, selIco, label) = items[i];
+                                return Expanded(
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      setState(() => _tabIndex = i);
+                                      if (i == 1) {
+                                        widget.controller.refreshDevices();
+                                      }
+                                    },
+                                    child: Column(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.center,
+                                      children: [
+                                        Icon(
+                                          active ? selIco : ico,
+                                          size: 21,
+                                          color: active
+                                              ? activeColor
+                                              : inactiveColor,
+                                        ),
+                                        const SizedBox(height: 2.5),
+                                        Text(
+                                          label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            height: 1.0,
+                                            color: active
+                                                ? activeColor
+                                                : inactiveColor,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                );
+                              }),
+                            ),
+                          ],
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -218,7 +341,7 @@ class _HomeScreenState extends State<HomeScreen> {
         .toList();
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 108),
       children: [
         Card(
           elevation: 0,
@@ -395,7 +518,7 @@ class _HomeScreenState extends State<HomeScreen> {
         await Future<void>.delayed(const Duration(milliseconds: 400));
       },
       child: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 108),
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -559,7 +682,7 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
         Expanded(
           child: ListView.builder(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 108),
             itemCount: st.history.length,
             itemBuilder: (_, idx) {
               final rec = st.history[idx];
@@ -590,7 +713,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildSettingsTab(BuildContext context, MobileAppState st) {
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 108),
       children: [
         Card(
           child: Padding(

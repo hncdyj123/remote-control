@@ -35,6 +35,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
   String? _shortcutFeedbackText;
   Timer? _shortcutFeedbackTimer;
   bool _dragLockActive = false;
+  bool _dockMoreOpen = false;
   bool _mouseWheelOpen = false;
   double? _mouseDockBottom;
   double? _wheelRightOffset;
@@ -732,6 +733,9 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       _gestureStartFocal = details.localFocalPoint;
                       _gestureStartPan = _pan;
                       _lastFocal = details.localFocalPoint;
+                      if (_dockMoreOpen) {
+                        setState(() => _dockMoreOpen = false);
+                      }
                       _maxPointersInGesture = details.pointerCount;
                       _gestureMoved = false;
                       _wheelAccum = 0.0;
@@ -739,7 +743,10 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     },
                     onScaleUpdate: (details) {
                       if (details.pointerCount > _maxPointersInGesture) {
-                        _maxPointersInGesture = details.pointerCount;
+                        if (_dockMoreOpen) {
+                        setState(() => _dockMoreOpen = false);
+                      }
+                      _maxPointersInGesture = details.pointerCount;
                       }
                       final delta = details.localFocalPoint - _lastFocal;
                       _lastFocal = details.localFocalPoint;
@@ -1128,35 +1135,52 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   )
                 else
-                  // Tiny floating pill to bring HUD back
+                  // Sleek bottom-right iOS liquid-glass orb to restore HUD
                   Positioned(
-                    top: 10,
-                    right: 10,
+                    right: 14,
+                    bottom: 16,
                     child: SafeArea(
-                      child: Material(
-                        color: Colors.black.withValues(alpha: 0.55),
-                        shape: const StadiumBorder(),
-                        child: InkWell(
-                          customBorder: const StadiumBorder(),
-                          onTap: () => setState(() => _hudVisible = true),
-                          child: const Padding(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
+                      top: false,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.48),
+                              blurRadius: 24,
+                              offset: const Offset(0, 8),
                             ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.tune, color: Colors.white, size: 16),
-                                SizedBox(width: 4),
-                                Text(
-                                  '菜单',
-                                  style: TextStyle(
+                          ],
+                        ),
+                        child: ClipOval(
+                          child: BackdropFilter(
+                            filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                            child: Material(
+                              color: const Color(0xB81C1C22),
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                customBorder: const CircleBorder(),
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _hudVisible = true);
+                                },
+                                child: Container(
+                                  width: 48,
+                                  height: 48,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.24),
+                                      width: 0.8,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.desktop_windows_outlined,
                                     color: Colors.white,
-                                    fontSize: 12,
+                                    size: 20,
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
@@ -1293,7 +1317,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                     ),
                   ),
 
-                // 3. Bottom Control & Shortcut Toolbar (auto-centered in landscape #1)
+                // 3. Bottom Control & Shortcut Toolbar (iOS 26 Liquid Glass Split Dock)
                 if (_hudVisible && !_inputBarOpen)
                   Positioned(
                     left: 0,
@@ -1304,98 +1328,28 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (_shortcutBarOpen)
+                          if (_shortcutBarOpen) ...[
                             _buildShortcutStrip(isLandscapeViewport),
-                          Align(
-                            alignment: isLandscapeViewport
-                                ? Alignment.center
-                                : Alignment.centerLeft,
-                            child: Container(
-                              margin: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.72),
-                                borderRadius: BorderRadius.circular(14),
-                                border: Border.all(color: Colors.white12),
-                              ),
-                              child: SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    _toolChip(
-                                      icon: _mode == _TouchControlMode.trackpad
-                                          ? Icons.mouse
-                                          : Icons.touch_app,
-                                      label: _mode == _TouchControlMode.trackpad
-                                          ? '触控板'
-                                          : '直触',
-                                      active: true,
-                                      onTap: () {
-                                        final nextMode =
-                                            _mode == _TouchControlMode.trackpad
-                                                ? _TouchControlMode.direct
-                                                : _TouchControlMode.trackpad;
-                                        setState(() => _mode = nextMode);
-                                        // #3 Cursor dedup toggle synced to host
-                                        widget.controller.setCursorOverlay(
-                                          nextMode == _TouchControlMode.direct,
-                                        );
-                                      },
-                                    ),
-                                    _toolChip(
-                                      icon: Icons.keyboard_alt_outlined,
-                                      label: '输入',
-                                      active: _inputBarOpen,
-                                      onTap: _openInputBar,
-                                    ),
-                                    _toolChip(
-                                      icon: Icons.ads_click,
-                                      label: '右键',
-                                      onTap: () => widget.controller
-                                          .sendClick(_cursorX, _cursorY, button: 1),
-                                    ),
-                                    _toolChip(
-                                      icon: Icons.shortcut,
-                                      label: '快捷键',
-                                      active: _shortcutBarOpen,
-                                      onTap: () => setState(() =>
-                                          _shortcutBarOpen = !_shortcutBarOpen),
-                                    ),
-                                    _toolChip(
-                                      icon: Icons.content_paste_go,
-                                      label: '传剪贴板',
-                                      onTap: () async {
-                                        final ok = await widget.controller
-                                            .pushLocalClipboardToRemote();
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(
-                                            SnackBar(
-                                              duration: const Duration(
-                                                milliseconds: 1200,
-                                              ),
-                                              content: Text(ok
-                                                  ? '已推送本机剪贴板文本至远端电脑'
-                                                  : '本机剪贴板暂无文本'),
-                                            ),
-                                          );
-                                        }
-                                      },
-                                    ),
-                                    _toolChip(
-                                      icon: Icons.pan_tool_alt_outlined,
-                                      label: _dragLockActive ? '松开左键' : '拖拽锁',
-                                      active: _dragLockActive,
-                                      onTap: _toggleDragLock,
-                                    ),
-                                  ],
+                            const SizedBox(height: 6),
+                          ],
+                          if (_dockMoreOpen)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Align(
+                                alignment: isLandscapeViewport
+                                    ? Alignment.center
+                                    : Alignment.centerRight,
+                                child: Padding(
+                                  padding: EdgeInsets.only(
+                                    right: isLandscapeViewport ? 0 : 14,
+                                  ),
+                                  child: _buildDockMorePopover(context),
                                 ),
                               ),
                             ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                            child: _buildIosSplitViewerDock(context),
                           ),
                         ],
                       ),
@@ -2091,35 +2045,317 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
     );
   }
 
-  Widget _toolChip({
-    required IconData icon,
-    required String label,
-    bool active = false,
-    required VoidCallback onTap,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 6),
-      child: Material(
-        color: active
-            ? RcColors.accent.withValues(alpha: 0.90)
-            : Colors.white.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(icon, color: Colors.white, size: 16),
-                const SizedBox(width: 5),
-                Text(
-                  label,
-                  style: const TextStyle(color: Colors.white, fontSize: 12),
+  Widget _buildIosSplitViewerDock(BuildContext context) {
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.50),
+                  blurRadius: 28,
+                  offset: const Offset(0, 10),
                 ),
               ],
             ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: BackdropFilter(
+                filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xB31C1C22),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.22),
+                      width: 0.7,
+                    ),
+                  ),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _iosDockPillBtn(
+                          icon: _mode == _TouchControlMode.trackpad
+                              ? Icons.mouse_outlined
+                              : Icons.touch_app_outlined,
+                          label:
+                              _mode == _TouchControlMode.trackpad ? '触控板' : '直触',
+                          softActive: true,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            final nextMode = _mode == _TouchControlMode.trackpad
+                                ? _TouchControlMode.direct
+                                : _TouchControlMode.trackpad;
+                            setState(() {
+                              _mode = nextMode;
+                              _dockMoreOpen = false;
+                            });
+                            widget.controller.setCursorOverlay(
+                              nextMode == _TouchControlMode.direct,
+                            );
+                          },
+                        ),
+                        _iosDockPillBtn(
+                          icon: Icons.keyboard_alt_outlined,
+                          label: '输入',
+                          active: _inputBarOpen,
+                          onTap: () {
+                            setState(() => _dockMoreOpen = false);
+                            _openInputBar();
+                          },
+                        ),
+                        _iosDockPillBtn(
+                          icon: Icons.ads_click,
+                          label: '右键',
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _dockMoreOpen = false);
+                            widget.controller
+                                .sendClick(_cursorX, _cursorY, button: 1);
+                            _showShortcutFeedback('已发送鼠标右键');
+                          },
+                        ),
+                        _iosDockPillBtn(
+                          icon: Icons.keyboard_command_key_rounded,
+                          label: '快捷键',
+                          active: _shortcutBarOpen,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() {
+                              _dockMoreOpen = false;
+                              _shortcutBarOpen = !_shortcutBarOpen;
+                            });
+                          },
+                        ),
+                        _iosDockPillBtn(
+                          icon: _dragLockActive
+                              ? Icons.lock_open_rounded
+                              : Icons.lock_outline_rounded,
+                          label: _dragLockActive ? '松开' : '拖拽锁',
+                          warnActive: _dragLockActive,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            setState(() => _dockMoreOpen = false);
+                            _toggleDragLock();
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 9),
+        // Detached Circular Glass Orb (More: Clipboard / Hide Floating HUD)
+        Container(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.50),
+                blurRadius: 28,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: ClipOval(
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+              child: Material(
+                color: _dockMoreOpen
+                    ? RcColors.accent
+                    : const Color(0xB31C1C22),
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() => _dockMoreOpen = !_dockMoreOpen);
+                  },
+                  child: Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: Colors.white.withValues(
+                          alpha: _dockMoreOpen ? 0.34 : 0.22,
+                        ),
+                        width: 0.7,
+                      ),
+                    ),
+                    child: const Icon(
+                      Icons.more_horiz_rounded,
+                      color: Colors.white,
+                      size: 22,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _iosDockPillBtn({
+    required IconData icon,
+    required String label,
+    bool active = false,
+    bool softActive = false,
+    bool warnActive = false,
+    required VoidCallback onTap,
+  }) {
+    final Color bg;
+    if (warnActive) {
+      bg = const Color(0xEBFF9F0A);
+    } else if (active) {
+      bg = RcColors.accent;
+    } else if (softActive) {
+      bg = Colors.white.withValues(alpha: 0.13);
+    } else {
+      bg = Colors.transparent;
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 1.5),
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: onTap,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 50),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6.5),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: Colors.white, size: 18),
+                const SizedBox(height: 2.5),
+                Text(
+                  label,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.0,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDockMorePopover(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(20),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.54),
+            blurRadius: 28,
+            offset: const Offset(0, 10),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(20),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+          child: Container(
+            width: 146,
+            padding: const EdgeInsets.all(6),
+            decoration: BoxDecoration(
+              color: const Color(0xD61C1C22),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: Colors.white.withValues(alpha: 0.22),
+                width: 0.7,
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _popoverRow(
+                  icon: Icons.content_paste_go_rounded,
+                  label: '传剪贴板',
+                  onTap: () async {
+                    setState(() => _dockMoreOpen = false);
+                    final ok = await widget.controller
+                        .pushLocalClipboardToRemote();
+                    if (mounted) {
+                      _showShortcutFeedback(
+                        ok ? '已推送剪贴板至远端电脑' : '本机剪贴板暂无文本',
+                      );
+                    }
+                  },
+                ),
+                const SizedBox(height: 2),
+                _popoverRow(
+                  icon: Icons.keyboard_arrow_down_rounded,
+                  label: '收起悬浮栏',
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    setState(() {
+                      _dockMoreOpen = false;
+                      _shortcutBarOpen = false;
+                      _hudVisible = false;
+                    });
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _popoverRow({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(13),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(13),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+          child: Row(
+            children: [
+              Icon(icon, color: Colors.white, size: 17),
+              const SizedBox(width: 8),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ),
         ),
       ),

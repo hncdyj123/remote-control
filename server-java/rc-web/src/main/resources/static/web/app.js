@@ -512,6 +512,16 @@ function layoutCanvas() {
   } else {
     cur.classList.add('hidden');
   }
+
+  const zBtn = $('btnHudZoom');
+  if (zBtn) {
+    if (ui.zoom > 1.04) {
+      zBtn.classList.remove('hidden');
+      zBtn.textContent = `${ui.zoom.toFixed(1)}×`;
+    } else {
+      zBtn.classList.add('hidden');
+    }
+  }
 }
 
 function enqueueFullFrame(f) {
@@ -621,6 +631,8 @@ function initCanvasInteractions() {
   let maxTouchCount = 0;
   let moved = false;
   let ignoreTap = false;
+  let touchStartX = 0;
+  let touchStartY = 0;
   let lastSingleX = 0;
   let lastSingleY = 0;
   let lastTapMs = 0;
@@ -631,6 +643,7 @@ function initCanvasInteractions() {
   let lastTwoFingerY = 0;
   let wheelAccum = 0;
   let directDragging = false;
+  let panningCanvas = false;
 
   stage.addEventListener('touchstart', (ev) => {
     if (!client.session) return;
@@ -652,22 +665,21 @@ function initCanvasInteractions() {
 
     if (activeTouches.size === 1) {
       const t = ev.touches[0];
+      touchStartX = t.clientX;
+      touchStartY = t.clientY;
       lastSingleX = t.clientX;
       lastSingleY = t.clientY;
       moved = false;
-      if (ui.touchMode === 'direct' && !ignoreTap) {
-        const { nx, ny } = screenToNorm(t.clientX, t.clientY);
-        ui.cursorX = nx;
-        ui.cursorY = ny;
-        client.sendPointerMove(nx, ny);
-        client.sendPointerButton(nx, ny, 0, true);
-        directDragging = true;
-      }
+      panningCanvas = false;
+      directDragging = false;
+      // Do NOT send left-mouse-down on touchstart! Wait for gesture intent
+      // so zooming/panning never turns into accidental text selection.
     } else if (activeTouches.size === 2) {
       if (directDragging) {
         client.sendPointerButton(ui.cursorX, ui.cursorY, 0, false);
         directDragging = false;
       }
+      panningCanvas = false;
       const [a, b] = Array.from(activeTouches.values());
       pinchStartDist = Math.hypot(b.x - a.x, b.y - a.y);
       pinchStartZoom = ui.zoom;
@@ -691,34 +703,67 @@ function initCanvasInteractions() {
       const t = ev.touches[0];
       const dx = t.clientX - lastSingleX;
       const dy = t.clientY - lastSingleY;
-      if (Math.hypot(dx, dy) > 2.5) moved = true;
+      const totalDist = Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY);
+      if (totalDist > 6) moved = true;
       lastSingleX = t.clientX;
       lastSingleY = t.clientY;
 
       if (ui.touchMode === 'trackpad') {
         const rect = getTransformedRect();
-        const gain = 1.35;
-        ui.cursorX = Math.max(0, Math.min(1, ui.cursorX + (dx * gain) / Math.max(200, rect.w)));
-        ui.cursorY = Math.max(0, Math.min(1, ui.cursorY + (dy * gain) / Math.max(200, rect.h)));
+        const gain = 1.35 / Math.max(1, ui.zoom);
+        ui.cursorX = Math.max(0, Math.min(1, ui.cursorX + (dx * gain) / Math.max(200, rect.w / ui.zoom)));
+        ui.cursorY = Math.max(0, Math.min(1, ui.cursorY + (dy * gain) / Math.max(200, rect.h / ui.zoom)));
         layoutCanvas();
         throttledMove(ui.cursorX, ui.cursorY);
-      } else {
+      } else if (ui.zoom > 1.04 && !ui.dragLock) {
+        // Zoomed direct-touch mode: 1-finger drag pans the zoomed viewport smoothly (no accidental selection!)
+        if (moved) {
+          panningCanvas = true;
+          ui.panX += dx;
+          ui.panY += dy;
+          clampPan();
+          layoutCanvas();
+        }
+      } else if (!ignoreTap) {
+        // 1x direct-touch (or drag-lock active): begin mouse drag only after clear movement
         const { nx, ny } = screenToNorm(t.clientX, t.clientY);
         ui.cursorX = nx;
         ui.cursorY = ny;
-        throttledMove(nx, ny);
+        if (ui.dragLock) {
+          throttledMove(nx, ny);
+        } else if (!directDragging && moved) {
+          const startNorm = screenToNorm(touchStartX, touchStartY);
+          client.sendPointerMove(startNorm.nx, startNorm.ny);
+          client.sendPointerButton(startNorm.nx, startNorm.ny, 0, true);
+          directDragging = true;
+          throttledMove(nx, ny, true);
+        } else if (directDragging) {
+          throttledMove(nx, ny);
+        }
       }
     } else if (activeTouches.size === 2) {
       const [a, b] = Array.from(activeTouches.values());
       const dist = Math.hypot(b.x - a.x, b.y - a.y);
       const mid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
       const distRatio = pinchStartDist > 10 ? dist / pinchStartDist : 1;
+      const midMove = Math.hypot(mid.x - pinchStartMid.x, mid.y - pinchStartMid.y);
+      if (Math.abs(distRatio - 1) > 0.04 || midMove > 6) moved = true;
 
-      if (Math.abs(distRatio - 1) > 0.08 || ui.zoom > 1.05) {
-        const nextZoom = Math.max(1.0, Math.min(4.0, pinchStartZoom * distRatio));
+      if (Math.abs(distRatio - 1) > 0.06 || ui.zoom > 1.04) {
+        // Focal-point anchored pinch-zoom & 2-finger pan
+        const nextZoom = Math.max(1.0, Math.min(4.5, pinchStartZoom * distRatio));
+        const base = getFittedRect();
+        const vpCx = base.vw * 0.5;
+        const vpCy = base.vh * 0.5;
+        const startRelX = pinchStartMid.x - vpCx;
+        const startRelY = pinchStartMid.y - vpCy;
+        const curRelX = mid.x - vpCx;
+        const curRelY = mid.y - vpCy;
+        const scaleRatio = nextZoom / Math.max(0.01, pinchStartZoom);
+
         ui.zoom = nextZoom;
-        ui.panX = pinchStartPan.x + (mid.x - pinchStartMid.x);
-        ui.panY = pinchStartPan.y + (mid.y - pinchStartMid.y);
+        ui.panX = (pinchStartPan.x - startRelX) * scaleRatio + curRelX;
+        ui.panY = (pinchStartPan.y - startRelY) * scaleRatio + curRelY;
         clampPan();
         layoutCanvas();
       } else {
@@ -746,7 +791,14 @@ function initCanvasInteractions() {
       if (directDragging) {
         client.sendPointerButton(ui.cursorX, ui.cursorY, 0, false);
         directDragging = false;
-      } else if (!ignoreTap && maxTouchCount === 1 && !moved && ui.touchMode === 'trackpad') {
+      } else if (!panningCanvas && !ignoreTap && !ui.dragLock && maxTouchCount === 1 && !moved) {
+        // Crisp single/double tap in BOTH trackpad and direct-touch modes
+        if (ui.touchMode === 'direct') {
+          const { nx, ny } = screenToNorm(touchStartX, touchStartY);
+          ui.cursorX = nx;
+          ui.cursorY = ny;
+          client.sendPointerMove(nx, ny);
+        }
         const now = Date.now();
         if (now - lastTapMs < 260) {
           client.sendDoubleClick(ui.cursorX, ui.cursorY);
@@ -760,12 +812,14 @@ function initCanvasInteractions() {
       }
       maxTouchCount = 0;
       ignoreTap = false;
+      panningCanvas = false;
     }
   }, { passive: false });
 
   stage.addEventListener('touchcancel', () => {
     activeTouches.clear();
     maxTouchCount = 0;
+    panningCanvas = false;
     if (directDragging) {
       client.sendPointerButton(ui.cursorX, ui.cursorY, 0, false);
       directDragging = false;
@@ -1890,6 +1944,14 @@ function bootstrap() {
     syncFullscreenBtn();
     if (client.session) layoutCanvas();
   });
+  $('btnHudZoom').onclick = () => {
+    ui.lastUiTapMs = Date.now();
+    ui.zoom = 1.0;
+    ui.panX = 0;
+    ui.panY = 0;
+    layoutCanvas();
+    showFeedback('画面已重置为 100%');
+  };
   $('btnHudFullscreen').onclick = () => toggleFullscreenOrGuide();
   $('btnHudQuality').onclick = () => { ui.lastUiTapMs = Date.now(); openQualitySheet(); };
   $('btnHudMonitor').onclick = () => {

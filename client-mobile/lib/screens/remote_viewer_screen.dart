@@ -691,6 +691,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                         _resetRotaryWheelState();
                         setState(() => _mouseWheelOpen = false);
                       }
+                      if (_dragLockActive) return;
                       if (_mode == _TouchControlMode.direct) {
                         final norm =
                             _screenToNorm(details.localPosition, videoRect);
@@ -704,6 +705,7 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       }
                     },
                     onDoubleTapDown: (details) {
+                      if (_dragLockActive) return;
                       if (_mode == _TouchControlMode.direct) {
                         final norm =
                             _screenToNorm(details.localPosition, videoRect);
@@ -714,9 +716,11 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       }
                     },
                     onDoubleTap: () {
+                      if (_dragLockActive) return;
                       widget.controller.sendDoubleClick(_cursorX, _cursorY);
                     },
                     onLongPressStart: (details) {
+                      if (_dragLockActive) return;
                       if (_mode == _TouchControlMode.direct) {
                         final norm =
                             _screenToNorm(details.localPosition, videoRect);
@@ -750,7 +754,11 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                       }
                       final delta = details.localFocalPoint - _lastFocal;
                       _lastFocal = details.localFocalPoint;
-                      if (delta.distance > 1.5) {
+                      final totalDist =
+                          (details.localFocalPoint - _gestureStartFocal).distance;
+                      if (totalDist > 6.0 ||
+                          (details.pointerCount >= 2 &&
+                              (details.scale - 1.0).abs() > 0.04)) {
                         _gestureMoved = true;
                       }
 
@@ -838,14 +846,21 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                             _cursorX = norm.dx;
                             _cursorY = norm.dy;
                           });
-                          if (!_directDragDown && _gestureMoved) {
+                          if (_dragLockActive) {
+                            _throttledPointerMove(norm.dx, norm.dy);
+                          } else if (!_directDragDown && _gestureMoved) {
                             _directDragDown = true;
+                            final startNorm =
+                                _screenToNorm(_gestureStartFocal, videoRect);
+                            widget.controller
+                                .sendPointerMove(startNorm.dx, startNorm.dy);
                             widget.controller.sendPointerButton(
-                              norm.dx,
-                              norm.dy,
+                              startNorm.dx,
+                              startNorm.dy,
                               button: 0,
                               pressed: true,
                             );
+                            _throttledPointerMove(norm.dx, norm.dy);
                           } else if (_directDragDown) {
                             _throttledPointerMove(norm.dx, norm.dy);
                           }

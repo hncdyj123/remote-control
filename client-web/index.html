@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
@@ -158,18 +158,17 @@
 
     <!-- Top Floating HUD -->
     <div id="viewerTopHud" class="viewer-top-hud">
-      <div class="hud-pill">
-        <strong id="hudPeerName">远程主机</strong>
-        <span id="hudMetrics" style="color:rgba(235,235,245,0.72)">WS · --ms · --FPS</span>
+      <div class="hud-pill hud-peer-pill">
+        <strong id="hudPeerName" class="hud-peer-name">远程主机</strong>
+        <span id="hudMetrics" class="hud-metrics">--ms</span>
       </div>
       <div class="hud-pill hud-actions">
-        <button id="btnHudFullscreen" class="hud-btn" type="button">⛶ 全屏</button>
+        <button id="btnHudFullscreen" class="hud-btn" type="button" title="全屏">⛶</button>
         <button id="btnHudQuality" class="hud-btn" type="button">1080P</button>
         <button id="btnHudMonitor" class="hud-btn hidden" type="button">屏1</button>
         <button id="btnHudAudio" class="hud-btn" type="button">🔇</button>
         <button id="btnHudFiles" class="hud-btn" type="button">📁</button>
         <button id="btnHudHideKbd" class="hud-btn active hidden" type="button">⌨ 收起</button>
-        <button id="btnHudCollapse" class="hud-btn" type="button">隐藏栏</button>
         <button id="btnHudDisconnect" class="hud-btn danger" type="button">断开</button>
       </div>
     </div>

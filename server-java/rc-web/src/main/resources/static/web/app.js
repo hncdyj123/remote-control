@@ -89,14 +89,13 @@ const client = new RcWebClient({
 // Theme & PWA Detection
 // ============================================================================
 function syncThemeColorMeta(forceColor = null) {
-  const meta = $('themeColorMeta');
-  if (!meta) return;
-  if (forceColor) {
-    meta.setAttribute('content', forceColor);
-    return;
-  }
   const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-  meta.setAttribute('content', isDark ? '#1E1F24' : '#FFFFFF');
+  const color = forceColor || (isDark ? '#141418' : '#FFFFFF');
+  const meta = $('themeColorMeta');
+  if (meta) meta.setAttribute('content', color);
+  // Keep html/body background synced so iOS 26 Safari status bar never tints light over dark viewer
+  document.documentElement.style.backgroundColor = color;
+  document.body.style.backgroundColor = color;
 }
 
 function applyTheme(mode) {
@@ -432,7 +431,7 @@ function exitViewer() {
 function updateViewerHud(sess) {
   if (!sess) return;
   $('hudPeerName').textContent = sess.peerName || formatDeviceId(sess.peerId);
-  $('hudMetrics').textContent = `WS · ${sess.rttMs || '--'}ms · ${sess.fps || 0}FPS`;
+  $('hudMetrics').textContent = `${sess.rttMs || '--'}ms · ${sess.fps || 0}F`;
   const qOpt = QUALITY_PRESETS.find((q) => q.index === sess.qualityPreset) || QUALITY_PRESETS[1];
   $('btnHudQuality').textContent = qOpt.short;
 
@@ -1721,16 +1720,8 @@ function syncFullscreenBtn() {
   const btn = $('btnHudFullscreen');
   if (!btn) return;
   const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-  if (fsActive) {
-    btn.textContent = '⛶ 退出全屏';
-    btn.classList.add('active');
-  } else if (isIosSafari() && isStandalonePwa()) {
-    btn.textContent = '⛶ 纯净';
-    btn.classList.remove('active');
-  } else {
-    btn.textContent = '⛶ 全屏';
-    btn.classList.remove('active');
-  }
+  btn.textContent = '⛶';
+  btn.classList.toggle('active', fsActive);
 }
 
 function toggleFullscreenOrGuide() {
@@ -1920,7 +1911,8 @@ function bootstrap() {
     renderFileSheet();
   };
   $('btnHudHideKbd').onclick = () => closeIme();
-  $('btnHudCollapse').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = false; syncDockUi(); };
+  const collapseBtn = $('btnHudCollapse');
+  if (collapseBtn) collapseBtn.onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = false; syncDockUi(); };
   $('btnHudRestore').onclick = () => { ui.lastUiTapMs = Date.now(); ui.hudVisible = true; syncDockUi(); };
   $('btnHudDisconnect').onclick = () => {
     ui.lastUiTapMs = Date.now();

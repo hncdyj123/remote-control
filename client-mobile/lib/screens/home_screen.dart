@@ -221,10 +221,11 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final alignX = -1.0 + (2.0 * _tabIndex / (items.length - 1));
 
+    final hasHomeIndicator = MediaQuery.paddingOf(context).bottom > 0;
     return SafeArea(
       top: false,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+        padding: EdgeInsets.fromLTRB(18, 0, 18, hasHomeIndicator ? 2 : 12),
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 380),

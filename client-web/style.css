@@ -401,7 +401,7 @@ input, select, textarea {
   position: fixed;
   left: 0;
   right: 0;
-  bottom: calc(14px + var(--safe-bottom));
+  bottom: max(10px, calc(var(--safe-bottom) - 18px));
   z-index: 18;
   display: flex;
   justify-content: center;
@@ -554,12 +554,31 @@ input, select, textarea {
 .hud-pill::-webkit-scrollbar { display: none; }
 
 .hud-actions {
-  gap: 7px;
-  padding: 5px 8px;
+  gap: 5px;
+  padding: 5px 7px;
+  flex-shrink: 0;
+}
+
+.hud-peer-pill {
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.hud-peer-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 92px;
+}
+
+.hud-metrics {
+  color: rgba(235, 235, 245, 0.72);
+  white-space: nowrap;
+  font-size: 11px;
 }
 
 .hud-btn {
-  padding: 5px 9px;
+  padding: 4.5px 8px;
   min-height: 28px;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.13);
@@ -569,15 +588,15 @@ input, select, textarea {
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 .hud-btn.active { background: var(--accent); }
-.hud-btn.danger { background: rgba(255, 69, 58, 0.30); color: #FFD0CD; margin-left: 4px; }
+.hud-btn.danger { background: rgba(255, 69, 58, 0.30); color: #FFD0CD; margin-left: 2px; }
 
 .hud-restore-orb {
   position: absolute;
   right: calc(14px + var(--safe-right));
-  bottom: calc(18px + var(--safe-bottom));
+  bottom: max(12px, calc(var(--safe-bottom) - 16px));
   z-index: 25;
   width: 48px;
   height: 48px;
@@ -656,7 +675,7 @@ input, select, textarea {
   position: absolute;
   left: calc(10px + var(--safe-left));
   right: calc(10px + var(--safe-right));
-  bottom: calc(14px + var(--safe-bottom));
+  bottom: max(10px, calc(var(--safe-bottom) - 16px));
   z-index: 20;
   display: flex;
   flex-direction: column;

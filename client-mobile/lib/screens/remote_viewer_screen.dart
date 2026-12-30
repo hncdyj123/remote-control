@@ -1348,7 +1348,12 @@ class _RemoteViewerScreenState extends State<RemoteViewerScreen> {
                               ),
                             ),
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                            padding: EdgeInsets.fromLTRB(
+                              12,
+                              0,
+                              12,
+                              MediaQuery.paddingOf(context).bottom > 0 ? 2 : 10,
+                            ),
                             child: _buildIosSplitViewerDock(context),
                           ),
                         ],

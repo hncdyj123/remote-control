@@ -50,6 +50,7 @@ const ui = {
   remoteH: 720,
   lastMoveMs: 0,
   mouseWheelOpen: false,
+  dockMoreOpen: false,
   connecting: false,
   lastUiTapMs: 0,
   feedbackTimer: null,
@@ -87,11 +88,23 @@ const client = new RcWebClient({
 // ============================================================================
 // Theme & PWA Detection
 // ============================================================================
+function syncThemeColorMeta(forceColor = null) {
+  const meta = $('themeColorMeta');
+  if (!meta) return;
+  if (forceColor) {
+    meta.setAttribute('content', forceColor);
+    return;
+  }
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  meta.setAttribute('content', isDark ? '#1E1F24' : '#FFFFFF');
+}
+
 function applyTheme(mode) {
   localStorage.setItem(THEME_STORAGE_KEY, mode);
   const dark = mode === 'dark' ||
     (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  if (!client.session) syncThemeColorMeta();
   document.querySelectorAll('#themeSeg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.theme === mode);
   });
@@ -238,7 +251,7 @@ function buildDeviceRow(d, showManage) {
   if (showManage) {
     const editBtn = document.createElement('button');
     editBtn.className = 'btn-icon-sm';
-    editBtn.textContent = '✎';
+    editBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>';
     editBtn.title = '修改备注';
     editBtn.onclick = async () => {
       const next = window.prompt('修改设备备注', d.remark || '');
@@ -253,7 +266,7 @@ function buildDeviceRow(d, showManage) {
     };
     const delBtn = document.createElement('button');
     delBtn.className = 'btn-icon-sm';
-    delBtn.textContent = '🗑';
+    delBtn.innerHTML = '<svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
     delBtn.title = '解绑设备';
     delBtn.onclick = async () => {
       if (!window.confirm(`确定解绑设备「${name}」？`)) return;
@@ -377,6 +390,7 @@ async function startRemoteSession(targetId, code, sameOwner = false) {
 function enterViewer(sess) {
   $('homeView').classList.add('hidden');
   $('viewerView').classList.remove('hidden');
+  syncThemeColorMeta('#000000');
   ui.remoteW = sess.width || 1280;
   ui.remoteH = sess.height || 720;
   ui.zoom = 1.0;
@@ -388,6 +402,7 @@ function enterViewer(sess) {
   ui.dragLock = false;
   ui.shortcutOpen = false;
   ui.mouseWheelOpen = false;
+  ui.dockMoreOpen = false;
   resetStickyMods(false);
 
   const canvas = $('remoteCanvas');
@@ -407,8 +422,10 @@ function exitViewer() {
   closeSheet();
   closeIme();
   resetStickyMods(false);
+  ui.dockMoreOpen = false;
   $('viewerView').classList.add('hidden');
   $('homeView').classList.remove('hidden');
+  syncThemeColorMeta();
   refreshDevices();
 }
 
@@ -620,6 +637,7 @@ function initCanvasInteractions() {
     if (!client.session) return;
     ev.preventDefault();
     if (ui.mouseWheelOpen) toggleMouseWheel(false);
+    if (ui.dockMoreOpen) { ui.dockMoreOpen = false; syncDockUi(); }
 
     // Guard against accidental clicks when brushing iOS bottom Home-Indicator / Safari bar
     const vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
@@ -768,6 +786,7 @@ function initCanvasInteractions() {
   stage.addEventListener('mousedown', (ev) => {
     if (!client.session) return;
     ev.preventDefault();
+    if (ui.dockMoreOpen) { ui.dockMoreOpen = false; syncDockUi(); }
     const { nx, ny } = screenToNorm(ev.clientX, ev.clientY);
     ui.cursorX = nx;
     ui.cursorY = ny;
@@ -1772,10 +1791,19 @@ function toggleFullscreenOrGuide() {
 }
 
 function syncDockUi() {
-  $('dockMode').textContent = ui.touchMode === 'trackpad' ? '🖱 触控板' : '👆 直触';
+  const isTrackpad = ui.touchMode === 'trackpad';
+  $('dockModeLabel').textContent = isTrackpad ? '触控板' : '直触';
+  $('dockModeSvg').innerHTML = isTrackpad
+    ? '<rect x="3" y="4" width="18" height="16" rx="3.5"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="12" y1="15" x2="12" y2="20"/>'
+    : '<path d="M12 11V5a1.5 1.5 0 0 1 3 0v6"/><path d="M15 9.5a1.5 1.5 0 0 1 3 0v4.5a6 6 0 0 1-6 6h-1.2a5.5 5.5 0 0 1-4.6-2.5L4.4 14a1.4 1.4 0 0 1 2.2-1.7L9 14.5V6.5a1.5 1.5 0 0 1 3 0"/>';
   $('dockShortcut').classList.toggle('active', ui.shortcutOpen);
-  $('dockDragLock').classList.toggle('active', ui.dragLock);
-  $('dockDragLock').textContent = ui.dragLock ? '🔓 松开左键' : '🔒 拖拽锁';
+  $('dockDragLock').classList.toggle('warn-active', ui.dragLock);
+  $('dockDragLabel').textContent = ui.dragLock ? '松开' : '拖拽锁';
+  $('dockDragSvg').innerHTML = ui.dragLock
+    ? '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 7.6-1.6"/>'
+    : '<rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/>';
+  $('dockMoreOrb').classList.toggle('open', ui.dockMoreOpen);
+  $('dockMorePop').classList.toggle('hidden', !ui.dockMoreOpen);
   $('viewerTopHud').classList.toggle('hidden', !ui.hudVisible);
   $('viewerBottomStack').classList.toggle('hidden', !ui.hudVisible);
   $('btnHudRestore').classList.toggle('hidden', ui.hudVisible);
@@ -1820,10 +1848,13 @@ function bootstrap() {
     }
   };
 
-  // Home tabs
+  // Home tabs (iOS floating pill slider)
   document.querySelectorAll('.home-nav .nav-item').forEach((btn) => {
     btn.onclick = () => {
       ui.tab = btn.dataset.tab;
+      const idx = Number(btn.dataset.idx || 0);
+      const slider = $('homeTabSlider');
+      if (slider) slider.style.transform = `translateX(${idx * 100}%)`;
       document.querySelectorAll('.home-nav .nav-item').forEach((b) => b.classList.toggle('active', b === btn));
       $('tabAssist').classList.toggle('hidden', ui.tab !== 'assist');
       $('tabDevices').classList.toggle('hidden', ui.tab !== 'devices');
@@ -1928,12 +1959,36 @@ function bootstrap() {
     showFeedback('已发送鼠标右键');
   };
   $('dockShortcut').onclick = () => {
+    ui.lastUiTapMs = Date.now();
+    ui.dockMoreOpen = false;
     ui.shortcutOpen = !ui.shortcutOpen;
     syncDockUi();
     renderShortcutStrip();
   };
-  $('dockClipboard').onclick = () => handlePushClipboard();
+  $('dockMoreOrb').onclick = () => {
+    ui.lastUiTapMs = Date.now();
+    ui.dockMoreOpen = !ui.dockMoreOpen;
+    syncDockUi();
+  };
+  $('dockClipboard').onclick = () => {
+    ui.dockMoreOpen = false;
+    syncDockUi();
+    handlePushClipboard();
+  };
+  $('popFullscreen').onclick = () => {
+    ui.dockMoreOpen = false;
+    syncDockUi();
+    toggleFullscreenOrGuide();
+  };
+  $('popCollapseHud').onclick = () => {
+    ui.lastUiTapMs = Date.now();
+    ui.dockMoreOpen = false;
+    ui.shortcutOpen = false;
+    ui.hudVisible = false;
+    syncDockUi();
+  };
   $('dockDragLock').onclick = () => {
+    ui.lastUiTapMs = Date.now();
     ui.dragLock = !ui.dragLock;
     client.sendPointerButton(ui.cursorX, ui.cursorY, 0, ui.dragLock);
     syncDockUi();

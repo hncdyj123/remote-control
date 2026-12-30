@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="灵犀控">
   <meta name="format-detection" content="telephone=no">
-  <meta name="theme-color" content="#141418">
+  <meta id="themeColorMeta" name="theme-color" content="#FFFFFF">
   <title>灵犀控 Web · 远程控制</title>
   <link rel="manifest" href="/web/manifest.json">
   <link rel="icon" href="/web/icon.svg" type="image/svg+xml">
@@ -128,17 +128,23 @@
       </div>
     </main>
 
-    <nav class="home-nav">
-      <button class="nav-item active" data-tab="assist" type="button">
-        <span class="ico">🖥</span><span>远程协助</span>
-      </button>
-      <button class="nav-item" data-tab="devices" type="button">
-        <span class="ico">💻</span><span>设备列表</span>
-      </button>
-      <button class="nav-item" data-tab="settings" type="button">
-        <span class="ico">⚙</span><span>设置</span>
-      </button>
-    </nav>
+    <div class="home-tab-dock-wrap">
+      <nav class="ios-floating-tabbar home-nav" aria-label="主导航">
+        <div id="homeTabSlider" class="tab-slider"></div>
+        <button class="ios-tab-btn nav-item active" data-tab="assist" data-idx="0" type="button">
+          <svg viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2.8"/><path d="M8 20.5h8"/><path d="M12 17v3.5"/></svg>
+          <span>远程协助</span>
+        </button>
+        <button class="ios-tab-btn nav-item" data-tab="devices" data-idx="1" type="button">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2.4"/><path d="M2 19.5h20"/></svg>
+          <span>设备列表</span>
+        </button>
+        <button class="ios-tab-btn nav-item" data-tab="settings" data-idx="2" type="button">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>设置</span>
+        </button>
+      </nav>
+    </div>
   </section>
 
   <!-- ==================== Remote Viewer ==================== -->
@@ -168,7 +174,9 @@
       </div>
     </div>
 
-    <button id="btnHudRestore" class="hud-restore-btn hidden" type="button">展开工具栏</button>
+    <button id="btnHudRestore" class="hud-restore-orb hidden" type="button" title="展开悬浮控制栏">
+      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2.5"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>
+    </button>
 
     <div id="feedbackPill" class="feedback-pill hidden">
       <span class="feedback-dot"></span>
@@ -177,21 +185,59 @@
 
     <div id="peerBusyBanner" class="busy-banner hidden">被控端用户正在使用键鼠，已暂停远控输入</div>
 
-    <!-- Bottom Floating Scheme A Shortcut Strip + 6-Button Dock -->
+    <!-- Bottom Floating Scheme A Shortcut Strip + iOS 26 Liquid Glass Split Dock -->
     <div id="viewerBottomStack" class="viewer-bottom-stack">
       <div id="shortcutStrip" class="shortcut-strip hidden"></div>
-      <div class="dock-bar">
-        <button id="dockMode" class="dock-chip active" type="button">🖱 触控板</button>
-        <button id="dockInput" class="dock-chip" type="button">⌨ 输入</button>
-        <button id="dockRightClick" class="dock-chip" type="button">👆 右键</button>
-        <button id="dockShortcut" class="dock-chip" type="button">⚡ 快捷键</button>
-        <button id="dockClipboard" class="dock-chip" type="button">📋 传剪贴板</button>
-        <button id="dockDragLock" class="dock-chip" type="button">🔒 拖拽锁</button>
+      <div class="ios-viewer-dock-wrap">
+        <div class="ios-viewer-dock-main">
+          <button id="dockMode" class="ios-vdock-btn soft-active" type="button">
+            <svg id="dockModeSvg" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3.5"/><line x1="3" y1="15" x2="21" y2="15"/><line x1="12" y1="15" x2="12" y2="20"/></svg>
+            <span id="dockModeLabel">触控板</span>
+          </button>
+          <button id="dockInput" class="ios-vdock-btn" type="button">
+            <svg viewBox="0 0 24 24"><rect x="2.5" y="5.5" width="19" height="13" rx="3"/><line x1="6.5" y1="9.5" x2="7.5" y2="9.5"/><line x1="11.5" y1="9.5" x2="12.5" y2="9.5"/><line x1="16.5" y1="9.5" x2="17.5" y2="9.5"/><line x1="8" y1="14.5" x2="16" y2="14.5"/></svg>
+            <span>输入</span>
+          </button>
+          <button id="dockRightClick" class="ios-vdock-btn" type="button">
+            <svg viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 3v7h6"/></svg>
+            <span>右键</span>
+          </button>
+          <button id="dockShortcut" class="ios-vdock-btn" type="button">
+            <svg viewBox="0 0 24 24"><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg>
+            <span>快捷键</span>
+          </button>
+          <button id="dockDragLock" class="ios-vdock-btn" type="button">
+            <svg id="dockDragSvg" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>
+            <span id="dockDragLabel">拖拽锁</span>
+          </button>
+        </div>
+
+        <div class="ios-vdock-orb-wrap">
+          <div id="dockMorePop" class="dock-more-pop hidden">
+            <button id="dockClipboard" class="pop-row-btn" type="button">
+              <svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="4" rx="1.2"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><line x1="9" y1="12" x2="15" y2="12"/><line x1="9" y1="16" x2="13" y2="16"/></svg>
+              <span>传剪贴板</span>
+            </button>
+            <button id="popFullscreen" class="pop-row-btn" type="button">
+              <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              <span>纯净全屏</span>
+            </button>
+            <button id="popCollapseHud" class="pop-row-btn" type="button">
+              <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              <span>收起悬浮栏</span>
+            </button>
+          </div>
+          <button id="dockMoreOrb" class="ios-viewer-dock-orb" type="button" title="更多操作（剪贴板 / 全屏 / 收起）">
+            <svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="18" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- Floating Edge-Docked Mouse & Rotary Scroll Wheel -->
-    <button id="mouseDockBtn" class="mouse-dock-btn" type="button" title="展开滚轮">🖱</button>
+    <button id="mouseDockBtn" class="mouse-dock-btn" type="button" title="展开滚轮">
+      <svg viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="6"/><line x1="12" y1="7" x2="12" y2="11"/></svg>
+    </button>
     <div id="rotaryWheel" class="rotary-wheel hidden">
       <div class="rotary-ring-visual"></div>
       <div class="rotary-cue-up">▲</div>
